@@ -50,8 +50,29 @@ func isLocalIP(ip net.IP) bool {
 	return ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast())
 }
 
+// tailnetV4 is Tailscale's IPv4 range (100.64.0.0/10, carrier-grade NAT space). Its IPv6 range
+// (fd7a:115c:a1e0::/48) is a ULA prefix, which isLocalIP already accepts.
+var tailnetV4 = &net.IPNet{IP: net.IPv4(100, 64, 0, 0).To4(), Mask: net.CIDRMask(10, 32)}
+
+func isTailnetIP(ip net.IP) bool { return ip != nil && tailnetV4.Contains(ip) }
+
+// viaTailnet reports a request from a Tailscale peer: a 100.64/10 client that reached this machine's
+// own 100.64/10 address. The range is also used by ISPs for carrier-grade NAT, so the client address
+// alone does not prove the request came over Tailscale.
+func viaTailnet(r *http.Request, remote net.IP) bool {
+	if !isTailnetIP(remote) {
+		return false
+	}
+	la, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	if la == nil {
+		return false
+	}
+	host, _, err := net.SplitHostPort(la.String())
+	return err == nil && isTailnetIP(net.ParseIP(host))
+}
+
 // hostAllowed blocks DNS rebinding: the Host header must be a local IP literal, localhost,
-// this machine's hostname, or a typical LAN-only name (.local, .lan, .home, .internal).
+// this machine's hostname, or a typical LAN-only name (.local, .lan, .home, .internal, Tailscale's .ts.net).
 func hostAllowed(rawHost string) bool {
 	host := rawHost
 	if h, _, err := net.SplitHostPort(rawHost); err == nil {
@@ -62,7 +83,7 @@ func hostAllowed(rawHost string) bool {
 		return false
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		return isLocalIP(ip)
+		return isLocalIP(ip) || isTailnetIP(ip)
 	}
 	if host == "localhost" {
 		return true
@@ -70,7 +91,7 @@ func hostAllowed(rawHost string) bool {
 	if name, err := os.Hostname(); err == nil && strings.EqualFold(host, strings.TrimSpace(name)) {
 		return true
 	}
-	for _, suffix := range []string{".local", ".lan", ".home", ".internal", ".home.arpa"} {
+	for _, suffix := range []string{".local", ".lan", ".home", ".internal", ".home.arpa", ".ts.net"} {
 		if strings.HasSuffix(host, suffix) {
 			return true
 		}
@@ -78,12 +99,12 @@ func hostAllowed(rawHost string) bool {
 	return false
 }
 
-// lanOnly rejects requests that do not come from this machine or the local network,
+// lanOnly rejects requests that do not come from this machine, the local network or a Tailscale peer,
 // or that target a public host name.
 func lanOnly() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		remote := net.ParseIP(strings.TrimSpace(c.RemoteIP()))
-		if !isLocalIP(remote) || !hostAllowed(c.Request.Host) || crossSite(c.Request) {
+		if !(isLocalIP(remote) || viaTailnet(c.Request, remote)) || !hostAllowed(c.Request.Host) || crossSite(c.Request) {
 			c.AbortWithStatus(http.StatusNotFound)
 			return
 		}
