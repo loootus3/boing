@@ -118,6 +118,9 @@ type Window struct {
 	FableAllowance    *float64 `json:"fable_allowance,omitempty"`
 	// FableResetAt is when Fable's own weekly allowance resets.
 	FableResetAt *time.Time `json:"fable_reset_at,omitempty"`
+	// Estimated marks a window estimated from the proxy's own requests because the measurement
+	// is unavailable (account state "operable").
+	Estimated bool `json:"estimated,omitempty"`
 }
 
 // Entry is the usage snapshot of one credential.
@@ -146,6 +149,17 @@ type Entry struct {
 	RetryAt *time.Time `json:"retry_at,omitempty"`
 	// ResetCredits is the Claude reset-credit balance; nil when the account is not eligible.
 	ResetCredits *ResetCredits `json:"reset_credits,omitempty"`
+	// State is the account state (see AccountState); StateUntil ends a cooldown or, for a paused
+	// operable account, is the predicted reset. Estimated is set when Windows are estimated
+	// (operable) and EstimatedFrom is the last good measurement they start from. Paused is an
+	// operable account out of the rotation (estimated at or above operableCap).
+	State         string     `json:"state,omitempty"`
+	StateSince    *time.Time `json:"state_since,omitempty"`
+	StateUntil    *time.Time `json:"state_until,omitempty"`
+	Estimated     bool       `json:"estimated,omitempty"`
+	EstimatedFrom *time.Time `json:"estimated_from,omitempty"`
+	Paused        bool       `json:"paused,omitempty"`
+	LoginProblem  string     `json:"login_problem,omitempty"`
 }
 
 // MetadataUsageName is the auth-file metadata key holding the account name chosen on the /usage page.
@@ -232,7 +246,19 @@ type Tracker struct {
 	resetLocks   map[string]*sync.Mutex
 	resetPending map[string]string
 
+	// acct holds the computed account states (see accounts.go), calib the cached usage
+	// calibrations, lastTest the last test call per auth ID, ccEmail the cached e-mail of the
+	// local Claude Code login. All guarded by mu.
+	acct      map[string]*acctRuntime
+	calib     map[string]calibCache
+	lastTest  map[string]time.Time
+	ccEmail   string
+	ccEmailAt time.Time
+	// loginStarted is when the last browser login was started from the pages; guarded by mu.
+	loginStarted time.Time
+
 	// Test seams; nil means the production implementation.
+	history    *History
 	fetchFn    func(ctx context.Context, a *coreauth.Auth) (*Entry, error)
 	nowFn      func() time.Time
 	pauseFn    func(ctx context.Context, d time.Duration) error
@@ -264,6 +290,10 @@ func (t *Tracker) Start(manager *coreauth.Manager) {
 func (t *Tracker) lookup(authID string) (coreauth.ResetInfo, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
+	// An operable account is routed on its estimate: paused at operableCap, exhausted at 100%.
+	if rt := t.acct[authID]; rt != nil && rt.State == StateOperable && rt.Est != nil {
+		return coreauth.ResetInfo{ResetAt: rt.Est.Weekly.ResetAt, Exhausted: rt.Est.peak() >= 100, Paused: rt.Paused}, true
+	}
 	e, ok := t.entries[authID]
 	if !ok || len(e.Windows) == 0 || time.Since(e.DataAt) > staleAfter {
 		return coreauth.ResetInfo{}, false
@@ -561,8 +591,10 @@ func (t *Tracker) refreshAuthsMode(ctx context.Context, force, all bool, auths [
 	}
 	t.lastRefresh = now
 	for _, e := range fetched {
-		defaultHistory.recordQuota(e, now)
+		t.hist().recordQuota(e, now)
+		t.hist().recordAnchor(e, now)
 	}
+	t.updateStatesLocked(auths, now)
 }
 
 func (t *Tracker) hasNewAuths(auths []*coreauth.Auth) bool {
@@ -580,6 +612,10 @@ func trackedAuths(all []*coreauth.Auth) []*coreauth.Auth {
 	out := make([]*coreauth.Auth, 0, len(all))
 	for _, a := range all {
 		if a == nil {
+			continue
+		}
+		// Only subscription logins: AccountInfo returns the key itself for API-key credentials.
+		if a.AuthKind() != coreauth.AuthKindOAuth {
 			continue
 		}
 		switch strings.ToLower(a.Provider) {
@@ -632,7 +668,29 @@ func (t *Tracker) Snapshot() []Entry {
 			e.FableRank = fableRankOf(a)
 			e.Name = accountName(a)
 			e.NeedsLogin = strings.Contains(e.Error, "HTTP 401") || strings.Contains(strings.ToLower(a.StatusMessage), "invalid_grant")
-			if !activeSet && !a.Disabled && e.Mode != coreauth.UsageModeOff && !e.NeedsLogin && !e.resetInfo().Exhausted {
+			if rt := t.acct[a.ID]; rt != nil {
+				e.State = string(rt.State)
+				e.StateSince = timePtr(rt.Since)
+				e.LoginProblem = rt.LoginProblem
+				if rt.State == StateReconnect {
+					e.NeedsLogin = true
+				}
+				switch rt.State {
+				case StateLimited:
+					e.StateUntil = timePtr(rt.LimitedUntil)
+				case StateOperable:
+					if rt.Est != nil {
+						e.Estimated = true
+						e.EstimatedFrom = timePtr(rt.Est.From)
+						e.Windows = estimatedWindows(rt.Est, e.Windows)
+						e.Paused = rt.Paused
+						if rt.Paused {
+							e.StateUntil = timePtr(pausedUntil(rt.Est))
+						}
+					}
+				}
+			}
+			if !activeSet && !a.Disabled && e.Mode != coreauth.UsageModeOff && !e.NeedsLogin && !e.Paused && !e.resetInfo().Exhausted {
 				e.Active = true
 				activeSet = true
 			}
@@ -680,6 +738,9 @@ func (t *Tracker) activeIDsLocked(groups map[string][]*coreauth.Auth) map[string
 			e := t.entries[a.ID]
 			if e == nil {
 				e = &Entry{}
+			}
+			if rt := t.acct[a.ID]; rt != nil && rt.Paused {
+				continue
 			}
 			if canBeActive(a, e) {
 				active[a.ID] = true

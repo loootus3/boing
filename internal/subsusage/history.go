@@ -160,6 +160,9 @@ type historyData struct {
 	// known by the hour, from Hours.
 	Active     [][2]int64 `json:"act,omitempty"`
 	ActiveFrom int64      `json:"act_from,omitempty"`
+	// Anchors maps auth ID -> its last good usage measurement, the starting point of usage
+	// estimates while the measurement is unavailable (see estimate.go).
+	Anchors map[string]*anchorRec `json:"anc,omitempty"`
 }
 
 // History records request activity and quota samples for the charts on /usage.
@@ -171,6 +174,10 @@ type History struct {
 	once  sync.Once
 	// lastUsed maps auth ID -> time of the last proxied request. It is not persisted.
 	lastUsed map[string]time.Time
+	// lastOK and lastFail map auth ID -> time of the last successful / failed proxied request.
+	// They feed the account states (see accounts.go) and are not persisted.
+	lastOK   map[string]time.Time
+	lastFail map[string]time.Time
 }
 
 var defaultHistory = &History{data: newHistoryData()}
@@ -377,6 +384,7 @@ func (h *History) HandleUsage(ctx context.Context, record usage.Record) {
 	if at.After(h.lastUsed[authID]) {
 		h.lastUsed[authID] = at
 	}
+	h.recordOutcomeLocked(authID, at, record.Failed)
 	h.dirty = true
 }
 

@@ -35,6 +35,8 @@ type Handlers struct {
 	Callback gin.HandlerFunc
 	// PatchFields updates auth-file fields: {"name": "<auth id>", "<field>": value, ...}.
 	PatchFields gin.HandlerFunc
+	// DeleteFile deletes the auth file named in the "name" query parameter (management handler).
+	DeleteFile gin.HandlerFunc
 }
 
 // modePriority maps usage modes to credential priorities. Higher priorities are spent
@@ -296,7 +298,11 @@ func Register(engine *gin.Engine, h Handlers) {
 		c.JSON(http.StatusOK, gin.H{"id": id, "quota": DefaultHistory().QuotaAll(id)})
 	})
 	if h.LoginClaude != nil {
-		g.POST("/api/login/claude", requireUIHeader(forceWebUI(h.LoginClaude)))
+		loginClaude := forceWebUI(h.LoginClaude)
+		g.POST("/api/login/claude", requireUIHeader(func(c *gin.Context) {
+			t.MarkLoginStarted()
+			loginClaude(c)
+		}))
 	}
 	if h.LoginCodex != nil {
 		g.POST("/api/login/codex", requireUIHeader(forceWebUI(h.LoginCodex)))
@@ -374,4 +380,5 @@ func Register(engine *gin.Engine, h Handlers) {
 			h.PatchFields(c)
 		}))
 	}
+	registerAccounts(engine, g, t, h)
 }

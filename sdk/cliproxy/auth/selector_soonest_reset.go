@@ -20,6 +20,9 @@ type ResetInfo struct {
 	// FableExhausted reports that the credential's own weekly Fable allowance is fully used, so
 	// Fable requests would be refused while other models still work.
 	FableExhausted bool
+	// Paused reports that the tracker took the credential out of the rotation: its usage can
+	// only be estimated and the estimate reached the safety cap.
+	Paused bool
 }
 
 // isFableModel reports whether a model draws on the Fable-scoped weekly allowance.
@@ -32,6 +35,18 @@ func withoutFableExhausted(auths []*Auth) []*Auth {
 	out := make([]*Auth, 0, len(auths))
 	for _, a := range auths {
 		if info, ok := lookupResetInfo(a.ID); ok && info.FableExhausted {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// withoutPaused drops the credentials the usage tracker paused.
+func withoutPaused(auths []*Auth) []*Auth {
+	out := make([]*Auth, 0, len(auths))
+	for _, a := range auths {
+		if info, ok := lookupResetInfo(a.ID); ok && info.Paused {
 			continue
 		}
 		out = append(out, a)
@@ -118,6 +133,11 @@ func (s *SoonestResetSelector) Pick(ctx context.Context, provider, model string,
 	}
 	if len(usable) == 0 {
 		return nil, &Error{Code: "auth_unavailable", Message: "all available credentials are set to not be used", HTTPStatus: 503}
+	}
+	// A paused credential (estimated usage at the cap) is skipped while another one is available;
+	// when every candidate is paused they are still tried, since refusing would be a certain 503.
+	if rest := withoutPaused(usable); len(rest) > 0 {
+		usable = rest
 	}
 	// Fable has its own weekly allowance: a credential that used all of it would only answer 429,
 	// so it is skipped for Fable while another one still has room.

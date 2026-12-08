@@ -63,6 +63,7 @@ func (s *Server) setupRoutes() {
 		LoginStatus: s.mgmt.GetAuthStatus,
 		Callback:    s.mgmt.PostOAuthCallback,
 		PatchFields: s.mgmt.PatchAuthFileFields,
+		DeleteFile:  s.mgmt.DeleteAuthFile,
 	})
 	s.mgmt.SetAPICallCache(subsusage.Default().CachedAPICall)
 	// Start history first so the tracker's first quota samples are not overwritten by load.

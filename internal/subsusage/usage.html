@@ -238,6 +238,11 @@ section.blk{display:flex;flex-direction:column;gap:16px;min-width:0}
 .tick-key{white-space:normal}.tick-key i{display:inline-block;width:2px;height:10px;margin:0 5px 0 1px;border-radius:1px;background:var(--foreground);opacity:.7;vertical-align:-1px}
 .chip{display:inline-flex;align-items:center;gap:3px;height:20px;padding:0 7px;border-radius:999px;font-size:11.5px;font-weight:600}
 .chip svg.i{width:11px;height:11px}
+.estTag{display:inline-flex;align-items:center;height:16px;margin-left:5px;padding:0 5px;border-radius:4px;font-size:10px;font-weight:700;letter-spacing:.03em;vertical-align:middle;background:color-mix(in srgb,var(--warning) 15%,transparent);color:var(--warning-foreground)}
+.acctAlert{margin:0 0 8px;padding:10px 14px;border-radius:10px;font-size:13.5px;border:1px solid transparent}
+.acctAlert.warn{background:color-mix(in srgb,var(--warning) 13%,transparent);border-color:color-mix(in srgb,var(--warning) 35%,transparent);color:var(--warning-foreground)}
+.acctAlert.err{background:color-mix(in srgb,var(--error) 11%,transparent);border-color:color-mix(in srgb,var(--error) 35%,transparent);color:var(--error-foreground)}
+.acctAlert a{color:inherit;font-weight:600;text-decoration:underline}
 .chip.crit{background:color-mix(in srgb,var(--error) 13%,transparent);color:var(--error-foreground)}
 .chip.low{background:color-mix(in srgb,var(--warning) 15%,transparent);color:var(--warning-foreground)}
 .models{display:flex;flex-direction:column;gap:10px}
@@ -725,10 +730,12 @@ body.mini{overflow:hidden}
   <h1 class="tb-title">Uso do Claude</h1>
   <span class="live" id="live"><i></i><span id="liveTxt">carregando…</span></span>
   <button type="button" class="btn sm tb-ref" id="refreshBtn" data-tip="Buscar o uso de todas as contas agora (no máximo 1 vez por minuto)"><svg class="i" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg><span class="lbl">Atualizar</span></button>
+  <a class="btn sm" href="/accounts" style="text-decoration:none">Contas</a>
   <div class="spacer"></div>
 </div></header>
 <main>
   <div class="toast" id="toast"></div>
+  <div id="acctAlerts"></div>
   <div class="paste" id="paste">
     <p><b>Conectando de outro computador?</b> Depois de autorizar, a aba vai para um endereço <code>localhost</code> que não abre.
        Copie a URL inteira dessa aba e cole aqui.</p>
@@ -2180,7 +2187,7 @@ function ringBlock(w,acc,now,st,fc,a){
   // The "esgotada" chip already says it; don't repeat it in the status line.
   if(st&&st.t==="esgotada"&&i.left<=0)st=null;
   return `<div class="rb${i.reset?"":" none"}">${ring(i.reset?i.left:null,{pace:i.pace,tip:i.tip,viz:a?winViz(a,w,now,i,fc,acc,w.label,!!i.reset):"",color:acc,keep:1,fable:fab?null:w.fable_percent})}
-    <div class="rl">${esc(w.label)}${l?`<span class="chip ${l}">${ICON_ALERT}${i.left<=0?"esgotada":l==="crit"?"crítico":"baixo"}</span>`:""}</div>
+    <div class="rl">${esc(w.label)}${w.estimated?`<span class="estTag" title="Estimado a partir da última medição">ESTIMADO</span>`:""}${l?`<span class="chip ${l}">${ICON_ALERT}${i.left<=0?"esgotada":l==="crit"?"crítico":"baixo"}</span>`:""}</div>
     <div class="rs tabular"><span>${i.reset?`reseta em ${fmtLeft(i.reset-now)}`:"janela não iniciada"}</span>${st?`<span class="pc ${st.c}" tabindex="0" data-tip="${esc(st.tip)}">${st.t}</span>`:i.reset&&i.pace!=null&&i.left>0?(d=>`<span class="pc ${d<-5?"fast":""}">${d<-5?"acima do ritmo ideal":d>5?"abaixo do ritmo ideal":"no ritmo ideal"}</span>`)(i.left-i.pace):""}</div></div>`;
 }
 function modelRow(w,acc,now){
@@ -3021,6 +3028,17 @@ const histUrl=(range,heat)=>"/usage/api/history?range="+encodeURIComponent(range
 // loadSeq makes sure a slow response never overwrites the state of a newer load.
 let loadSeq=0;
 // A poll (`poll`) whose responses match the last ones only moves the clocks, re-rendering at most once a minute.
+// Strip above the page for Claude accounts whose usage is estimated or whose login is no longer valid.
+function renderAcctAlerts(){
+  const el=$("#acctAlerts");if(!el)return;
+  const hm=v=>{const d=v?new Date(v):null;return d&&!isNaN(d)?d.toLocaleTimeString("pt-BR",{hour:"2-digit",minute:"2-digit"}):"--:--"};
+  el.innerHTML=claudeAccs().map(a=>{
+    const n=esc(a.name||a.email||a.auth_id);
+    if(a.state==="operable")return `<div class="acctAlert warn">Conta ${n}: uso ESTIMADO (medição indisponível desde ${hm(a.estimated_from||a.state_since)}). <a href="/accounts">Reconecte a conta</a>${a.paused?" · fora do rodízio (estimado ≥ 90%)":""}</div>`;
+    if(a.state==="reconnect")return `<div class="acctAlert err">Conta ${n}: login inválido ou expirado. <a href="/accounts">Reconecte</a></div>`;
+    return "";
+  }).join("");
+}
 async function load(refresh,poll){
   if(DEMO){if(DEMO_MODE!=="loading")demo();return}
   const seq=++loadSeq,period=state.period;
@@ -3047,7 +3065,7 @@ async function load(refresh,poll){
     state.dataNow=Date.parse(data.now)||Date.now();state.recvAt=Date.now();
     if(/^Falha ao carregar/.test($("#toast").textContent))toast("");
     state.sig=sig;state.renderAt=Date.now();
-    renderAll();
+    renderAll();renderAcctAlerts();
     noticeActive();postForecast();loadArchive();
   }catch(e){if(seq===loadSeq){toast("Falha ao carregar: "+e.message,true);if(MINI)miniError(e.message)}}
 }
