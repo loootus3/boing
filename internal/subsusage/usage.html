@@ -33,7 +33,12 @@
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 button:focus-visible,select:focus-visible,input:focus-visible,.redact:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
-html,body{margin:0;background:var(--background);color:var(--foreground)}
+html{background:var(--background)}
+html,body{margin:0;color:var(--foreground)}
+body{background:transparent}
+#asciiBg{position:fixed;inset:0;width:100vw;height:100vh;z-index:-1;pointer-events:none;opacity:0;transition:opacity 1.2s ease}
+#asciiBg.on{opacity:1}
+body.mini #asciiBg,body.modal-open #asciiBg{display:none}
 body{font:14px/1.5 -apple-system,BlinkMacSystemFont,"Inter Variable","Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased;
   font-variant-numeric:tabular-nums;overflow-x:hidden}
 svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
@@ -715,6 +720,7 @@ body.mini{overflow:hidden}
 </style>
 </head>
 <body>
+<canvas id="asciiBg" aria-hidden="true"></canvas>
 <header class="topbar"><div class="tb">
   <h1 class="tb-title">Uso do Claude</h1>
   <span class="live" id="live"><i></i><span id="liveTxt">carregando…</span></span>
@@ -3408,6 +3414,67 @@ if(MINI){document.body.classList.add("mini","ready");
 if(!MINI&&(!DEMO||DEMO_MODE==="loading"))renderSkeleton();
 load(false);setInterval(()=>{if(!document.hidden)load(false,true)},45000);
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)load(false,true)});
+</script>
+<script>
+/* Fundo ASCII: campo de ondas lento, bem apagado, que reage de leve ao mouse. */
+(()=>{
+  const cv=document.getElementById("asciiBg");if(!cv||!cv.getContext)return;
+  const cx=cv.getContext("2d"),RAMP=" .·:-+*",CELL=16,FPS=14;
+  const still=matchMedia("(prefers-reduced-motion: reduce)"),dark=matchMedia("(prefers-color-scheme: dark)");
+  let W=0,H=0,cols=0,rows=0,dpr=1,ink=[],glint="",mx=-1e4,my=-1e4,last=0,raf=0,t0=performance.now();
+  function colors(){
+    const cs=getComputedStyle(document.documentElement);
+    const base=cs.getPropertyValue("--muted-foreground").trim()||"#888";
+    const a=dark.matches?[0,.10,.15,.20,.26,.32,.38]:[0,.12,.17,.22,.28,.34,.40];
+    ink=a.map(x=>`color-mix(in srgb,${base} ${Math.round(x*100)}%,transparent)`);
+    glint=`color-mix(in srgb,${cs.getPropertyValue("--claude").trim()||"#d97757"} ${dark.matches?45:40}%,transparent)`;
+  }
+  function size(){
+    dpr=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;
+    cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr);
+    cx.setTransform(dpr,0,0,dpr,0,0);
+    cx.font=`12px ${getComputedStyle(document.documentElement).getPropertyValue("--font-mono")||"monospace"}`;
+    cx.textAlign="center";cx.textBaseline="middle";
+    cols=Math.ceil(W/CELL)+1;rows=Math.ceil(H/CELL)+1;
+  }
+  function frame(t){
+    const s=(t-t0)/1000*.35;cx.clearRect(0,0,W,H);
+    const lv=RAMP.length-1,buckets=Array.from({length:lv+1},()=>[]),hot=[];
+    for(let j=0;j<rows;j++)for(let i=0;i<cols;i++){
+      const x=i*CELL,y=j*CELL;
+      let v=Math.sin(i*.11+s)+Math.sin(j*.17-s*.8)+Math.sin((i+j)*.07+s*.55)+Math.sin(Math.hypot(i-cols*.7,j-rows*.3)*.16-s*1.3);
+      v=(v+4)/8;                                     // 0..1
+      const d=Math.hypot(x-mx,y-my);
+      if(d<180)v+=(1-d/180)**2*.45*(.6+.4*Math.sin(d*.06-s*6));
+      v=v*v*1.15;                                    // deixa a maior parte vazia
+      const k=Math.min(lv,Math.floor(v*lv));
+      if(k<=0)continue;
+      if(k===lv&&((i*73856093^j*19349663)>>>0)%97===0)hot.push(x,y);
+      else buckets[k].push(x,y);
+    }
+    for(let k=1;k<=lv;k++){const b=buckets[k];if(!b.length)continue;cx.fillStyle=ink[k];const c=RAMP[k];for(let n=0;n<b.length;n+=2)cx.fillText(c,b[n],b[n+1])}
+    if(hot.length){cx.fillStyle=glint;for(let n=0;n<hot.length;n+=2)cx.fillText("+",hot[n],hot[n+1])}
+  }
+  function loop(t){
+    raf=requestAnimationFrame(loop);
+    if(t-last<1000/FPS)return;last=t;
+    if(document.body.classList.contains("mini")||document.body.classList.contains("modal-open"))return;
+    frame(t);
+  }
+  function start(){
+    cancelAnimationFrame(raf);raf=0;
+    if(still.matches){frame(t0+4000);return}
+    if(!document.hidden)raf=requestAnimationFrame(loop);
+  }
+  colors();size();start();requestAnimationFrame(()=>cv.classList.add("on"));
+  addEventListener("resize",()=>{size();if(still.matches)frame(t0+4000)},{passive:true});
+  addEventListener("pointermove",e=>{mx=e.clientX;my=e.clientY},{passive:true});
+  addEventListener("pointerout",e=>{if(!e.relatedTarget)mx=my=-1e4},{passive:true});
+  addEventListener("pointerup",e=>{if(e.pointerType!=="mouse")mx=my=-1e4},{passive:true});
+  document.addEventListener("visibilitychange",start);
+  dark.addEventListener?.("change",()=>{colors();if(still.matches)frame(t0+4000)});
+  still.addEventListener?.("change",start);
+})();
 </script>
 </body>
 </html>
