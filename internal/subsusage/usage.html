@@ -3448,7 +3448,7 @@ document.addEventListener("visibilitychange",()=>{if(!document.hidden)load(false
   // centro de cada faixa. O mouse acende a região em volta.
   const BANDS=[.3,.52,.74];
   function frame(t){
-    const s=(t-t0)/1000*.4;cx.clearRect(0,0,W,H);
+    const s=(t-t0)/1000*.26;cx.clearRect(0,0,W,H);
     const amp=Math.max(1,rows/36),boost=dark.matches?1:1.1,buckets=new Map();
     for(let i=0;i<cols;i++)for(let b=0;b<BANDS.length;b++){
       const cy=rows*BANDS[b]+(Math.sin(i*.07+s+b*2)*4.5+Math.sin(i*.023-s*.6+b)*6)*amp;
