@@ -27,7 +27,7 @@
   --border:rgba(255,255,255,.14);--input:rgba(255,255,255,.11);
   --success-foreground:#34d399;--warning-foreground:#fbbf24;--error:#f05252;--error-foreground:#f87171;--info-foreground:#60a5fa;
   --acc-1:#7d8cf0;--acc-2:#0096af;--acc-3:#e0609f;--acc-4:#b68b16;--acc-5:#8264c8;--acc-6:#459f5d;
-  --surf-a:rgba(255,255,255,.045);--surf-b:rgba(255,255,255,.012);--track:rgba(255,255,255,.09);--tl-a:.22;--ht-a:.10;--ht-l:.26;--lg-top:.40;--lg-bot:.04;--focus:#60a5fa;
+  --surf-a:#0c0c0d;--surf-b:#050506;--track:rgba(255,255,255,.09);--tl-a:.22;--ht-a:.10;--ht-l:.26;--lg-top:.40;--lg-bot:.04;--focus:#60a5fa;
   color-scheme:dark;
 }}
 *{box-sizing:border-box}
@@ -47,7 +47,7 @@ svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-widt
 .tabular{font-variant-numeric:tabular-nums}
 
 /* top bar */
-.topbar{position:sticky;top:0;z-index:30;border-bottom:1px solid var(--border);background:color-mix(in srgb,var(--background) 94%,transparent);
+.topbar{position:sticky;top:0;z-index:30;border-bottom:1px solid var(--border);background:var(--background);
   backdrop-filter:blur(12px) saturate(1.14);-webkit-backdrop-filter:blur(12px) saturate(1.14)}
 .tb{max-width:72rem;margin:0 auto;min-height:56px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 24px}
 .live{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--muted-foreground);white-space:nowrap}
@@ -3421,13 +3421,15 @@ document.addEventListener("visibilitychange",()=>{if(!document.hidden)load(false
   const cv=document.getElementById("asciiBg");if(!cv||!cv.getContext)return;
   const cx=cv.getContext("2d"),RAMP=" .·:",CELL=16,FPS=14;
   const still=matchMedia("(prefers-reduced-motion: reduce)"),dark=matchMedia("(prefers-color-scheme: dark)");
-  let W=0,H=0,cols=0,rows=0,dpr=1,ink=[],glint="",mx=-1e4,my=-1e4,last=0,raf=0,t0=performance.now();
+  let W=0,H=0,cols=0,rows=0,dpr=1,ink=[],mx=-1e4,my=-1e4,last=0,raf=0,t0=performance.now();
+  // Cada faixa do terreno ganha uma cor da paleta do painel (azul, ciano, rosa,
+  // roxo, laranja Claude, verde); pontos herdam a cor da faixa, bem mais fracos.
   function colors(){
-    const cs=getComputedStyle(document.documentElement);
-    const base=cs.getPropertyValue("--muted-foreground").trim()||"#888";
-    const a=dark.matches?[0,.10,.15,.20,.26,.32,.38]:[0,.12,.17,.22,.28,.34,.40];
-    ink=a.map(x=>`color-mix(in srgb,${base} ${Math.round(x*100)}%,transparent)`);
-    glint=`color-mix(in srgb,${cs.getPropertyValue("--claude").trim()||"#d97757"} ${dark.matches?45:40}%,transparent)`;
+    const cs=getComputedStyle(document.documentElement),g=n=>cs.getPropertyValue(n).trim();
+    const pal=["--acc-1","--acc-2","--acc-3","--acc-5","--claude","--acc-6"].map(n=>g(n)||"#888");
+    const mix=(c,x)=>`color-mix(in srgb,${c} ${Math.round(x*100)}%,transparent)`;
+    const fa=dark.matches?[0,.16,.24,.32]:[0,.18,.26,.34],la=dark.matches?[.42,.58,.74]:[.4,.52,.66];
+    ink=pal.map(c=>({fill:fa.map(x=>mix(c,x)),line:la.map(x=>mix(c,x))}));
   }
   function size(){
     dpr=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;
@@ -3438,30 +3440,27 @@ document.addEventListener("visibilitychange",()=>{if(!document.hidden)load(false
     cols=Math.ceil(W/CELL)+1;rows=Math.ceil(H/CELL)+1;
   }
   // Mistura: o campo de ondas vira um "terreno"; pontos apagados preenchem os
-  // vales e curvas de nível (- | / \) marcam as faixas, com uma em laranja.
+  // vales e curvas de nível (- | / \) marcam as faixas, cada uma com uma cor.
   const field=(i,j,s)=>Math.sin(i*.045+s)+Math.sin(j*.07-s*.7)+Math.sin((i-j)*.035+s*.4)+.8*Math.sin(Math.hypot(i-cols*.3,j-rows*.6)*.09-s);
   const BANDS=1.3,EDGE=.11,LINES="|/-\\";
   function frame(t){
     const s=(t-t0)/1000*.12;cx.clearRect(0,0,W,H);
-    const fill=[[],[],[],[]],line=[[],[],[]],hot=[];
+    const P=ink.length,buckets=new Map();
+    const add=(col,ch,x,y)=>{let b=buckets.get(col);if(!b)buckets.set(col,b=[]);b.push(ch,x,y)};
     for(let j=0;j<rows;j++)for(let i=0;i<cols;i++){
       const x=i*CELL,y=j*CELL,d=Math.hypot(x-mx,y-my);
       const lift=d<180?(1-d/180)**2*(1.4+.35*Math.sin(d*.05-s*40)):0;
-      const v=field(i,j,s)+lift,f=((v*BANDS)%1+1)%1,edge=Math.min(f,1-f);
+      const v=field(i,j,s)+lift,band=Math.floor(v*BANDS),f=v*BANDS-band,edge=Math.min(f,1-f);
       if(edge<EDGE){
+        const ln=Math.round(v*BANDS),c=ink[((ln%P)+P)%P];  // os dois lados da curva com a mesma cor
         const gx=field(i+1,j,s)-field(i-1,j,s),gy=field(i,j+1,s)-field(i,j-1,s);
-        const ch=LINES[Math.round((Math.atan2(gy,gx)+Math.PI)/(Math.PI/4))%4];
-        if(Math.floor(v*BANDS)===3){hot.push(ch,x,y);continue}
-        line[edge<.035?2:edge<.07?1:0].push(ch,x,y);continue;
+        add(c.line[edge<.035?2:edge<.07?1:0],LINES[Math.round((Math.atan2(gy,gx)+Math.PI)/(Math.PI/4))%4],x,y);continue;
       }
       const n=Math.max(0,(v+3.6)/7.2);                // preenchimento esparso, só nas cristas
       const k=Math.min(3,Math.floor(n*n*n*5));if(k<=0)continue;
-      fill[k].push(RAMP[k],x,y);
+      add(ink[((band%P)+P)%P].fill[k],RAMP[k],x,y);
     }
-    const put=(arr,col)=>{if(!arr.length)return;cx.fillStyle=col;for(let n=0;n<arr.length;n+=3)cx.fillText(arr[n],arr[n+1],arr[n+2])};
-    for(let k=1;k<4;k++)put(fill[k],ink[k]);
-    for(let k=0;k<3;k++)put(line[k],ink[k+4]);
-    put(hot,glint);
+    for(const [col,b] of buckets){cx.fillStyle=col;for(let n=0;n<b.length;n+=3)cx.fillText(b[n],b[n+1],b[n+2])}
   }
   function loop(t){
     raf=requestAnimationFrame(loop);
