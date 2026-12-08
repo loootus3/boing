@@ -3422,18 +3422,19 @@ document.addEventListener("visibilitychange",()=>{if(!document.hidden)load(false
   const cx=cv.getContext("2d"),CELL=16,FPS=14;
   const still=matchMedia("(prefers-reduced-motion: reduce)"),dark=matchMedia("(prefers-color-scheme: dark)");
   let W=0,H=0,cols=0,rows=0,dpr=1,mx=-1e4,my=-1e4,last=0,raf=0,t0=performance.now();
-  // Paleta do painel (azul, ciano, rosa, roxo, laranja Claude, verde); a aurora
-  // percorre o degradê azul → ciano → rosa → roxo ao longo da largura.
+  // Paleta do painel na ordem do círculo cromático (laranja, verde, ciano, azul,
+  // roxo, rosa), misturada em oklch para os tons intermediários não ficarem sujos; a aurora
+  // dá a cada faixa um terço da paleta (que gira devagar), então nunca ficam iguais.
   let pal=[],styles=new Map();
   function colors(){
     const cs=getComputedStyle(document.documentElement),g=n=>cs.getPropertyValue(n).trim();
-    pal=["--acc-1","--acc-2","--acc-3","--acc-5","--claude","--acc-6"].map(n=>g(n)||"#888");styles.clear();
+    pal=["--claude","--acc-6","--acc-2","--acc-1","--acc-5","--acc-3"].map(n=>g(n)||"#888");styles.clear();
   }
   function style(u,a){                               // cor no degradê u (0..1), alfa a
     const qu=Math.round((((u%1)+1)%1)*48)/48,qa=Math.round(Math.min(1,a)*10)/10,key=qu+"|"+qa;
     let v=styles.get(key);if(v)return v;
     const x=qu*pal.length,i=Math.floor(x)%pal.length,f=x-Math.floor(x);
-    v=`color-mix(in srgb,color-mix(in srgb,${pal[i]} ${Math.round((1-f)*100)}%,${pal[(i+1)%pal.length]}) ${Math.round(qa*100)}%,transparent)`;
+    v=`color-mix(in srgb,color-mix(in oklch,${pal[i]} ${Math.round((1-f)*100)}%,${pal[(i+1)%pal.length]}) ${Math.round(qa*100)}%,transparent)`;
     styles.set(key,v);return v;
   }
   function size(){
@@ -3459,7 +3460,7 @@ document.addEventListener("visibilitychange",()=>{if(!document.hidden)load(false
         const e=Math.sqrt(1-d)*(.65+.35*Math.sin(i*.31+s*3+b))+(dm<140?(1-dm/140)*.4:0);
         if(e<.08)continue;
         const ch=e>.85?"#":e>.68?"*":e>.48?"+":e>.28?":":".";
-        const col=style(i/cols*.55+b*.08,(.16+e*.62)*boost);
+        const col=style(b/BANDS.length+i/cols*.25+s*.012,(.16+e*.62)*boost);
         let arr=buckets.get(col);if(!arr)buckets.set(col,arr=[]);arr.push(ch,x,y);
       }
     }
