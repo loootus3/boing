@@ -672,9 +672,9 @@ func (t *Tracker) Snapshot() []Entry {
 				e.State = string(rt.State)
 				e.StateSince = timePtr(rt.Since)
 				e.LoginProblem = rt.LoginProblem
-				if rt.State == StateReconnect {
-					e.NeedsLogin = true
-				}
+				// The account state already waits loginGrace before asking for a new login, so a single
+				// failed refresh or 401 does not flag the card.
+				e.NeedsLogin = rt.State == StateReconnect
 				switch rt.State {
 				case StateLimited:
 					e.StateUntil = timePtr(rt.LimitedUntil)

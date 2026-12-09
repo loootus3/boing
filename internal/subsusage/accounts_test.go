@@ -145,8 +145,45 @@ func TestStateTransitionsThroughTracker(t *testing.T) {
 	tr.entries["a.json"].Error = "HTTP 429"
 	tr.updateStatesLocked(auths, now)
 	rt = tr.acct["a.json"]
+	if rt.State == StateReconnect || rt.LoginProblem != "" {
+		t.Fatalf("fresh refresh failure: %+v, want no reconnect yet (grace)", rt)
+	}
+	// Still failing 31 minutes later with no successful request since: reconnect.
+	now = now.Add(31 * time.Minute)
+	tr.updateStatesLocked(auths, now)
+	rt = tr.acct["a.json"]
 	if rt.State != StateReconnect || !strings.Contains(rt.LoginProblem, "expirado") {
-		t.Fatalf("broken refresh: %+v, want reconnect with expired-token problem", rt)
+		t.Fatalf("broken refresh after grace: %+v, want reconnect with expired-token problem", rt)
+	}
+	// A successful request clears the reconnect request at once (the login works after all).
+	h.mu.Lock()
+	h.recordOutcomeLocked("a.json", now, false)
+	h.mu.Unlock()
+	tr.updateStatesLocked(auths, now)
+	if rt = tr.acct["a.json"]; rt.State == StateReconnect {
+		t.Fatalf("after a successful request: %+v, want no reconnect", rt)
+	}
+}
+
+func TestLoginBrokenNeedsGraceWithoutSuccess(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name     string
+		seen     bool
+		badSince time.Time
+		lastOK   time.Time
+		want     bool
+	}{
+		{"no problem", false, now.Add(-time.Hour), time.Time{}, false},
+		{"just started failing", true, now.Add(-5 * time.Minute), time.Time{}, false},
+		{"failing 31m, never succeeded since start", true, now.Add(-31 * time.Minute), time.Time{}, true},
+		{"failing 31m but a request succeeded 10m ago", true, now.Add(-31 * time.Minute), now.Add(-10 * time.Minute), false},
+		{"failing 2h, last success 40m ago", true, now.Add(-2 * time.Hour), now.Add(-40 * time.Minute), true},
+	}
+	for _, c := range cases {
+		if got := loginBrokenFor(c.seen, c.badSince, c.lastOK, now); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 
@@ -301,6 +338,7 @@ func renderServer(t *testing.T) (*gin.Engine, func()) {
 	h.recordOutcomeLocked("operable.json", now.Add(-time.Minute), false)
 	h.mu.Unlock()
 	tr.entries["reconnect.json"] = &Entry{AuthID: "reconnect.json", Provider: "claude", Error: "HTTP 401"}
+	tr.acct = map[string]*acctRuntime{"reconnect.json": {State: StateOK, LoginBadSince: now.Add(-time.Hour)}}
 	tr.updateStatesLocked(m.List(), now)
 
 	prev := defaultTracker

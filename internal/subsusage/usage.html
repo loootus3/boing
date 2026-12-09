@@ -1454,15 +1454,23 @@ function dryStats(rec,t0){let h=0,first=null;
 // account then serves the Fable share with other models until its weekly reset.
 // {plan:[{id,kind,at,gain,label}], before, after, rec (with the plan), credits (count usable)}
 const RS_PLAN_KINDS={fable:"Reset do Fable",weekly:"Reset semanal",full:"Reset completo"};
+// How long before a credit expires the plan uses it at the latest, when waiting longer would lose it.
+const RS_EXP_MARGIN=1800;
+// Expiry (unix s) of the account's reset credit of a kind, or null.
+function rsExpOf(a,kind){const o=((a.reset_credits&&a.reset_credits.options)||[]).find(x=>x.kind===kind);
+  const e=o&&o.expires_at?Date.parse(o.expires_at)/1000:NaN;return isFinite(e)?e:null}
 function resetPlan(now){
   return memo("rsplan",[...simDeps(now),tlo.scen,[...tlo.hide].join(",")],()=>{
     const base=chartForecast(now),t0=now/1000,credits=[];
-    for(const a of base.accs){const rc=a.reset_credits;for(const o of (rc&&rc.options)||[])if(o.available>0&&RS_PLAN_KINDS[o.kind])credits.push({id:a.auth_id,kind:o.kind,n:o.available,a})}
+    for(const a of base.accs){const rc=a.reset_credits;for(const o of (rc&&rc.options)||[])if(o.available>0&&RS_PLAN_KINDS[o.kind])credits.push({id:a.auth_id,kind:o.kind,n:o.available,a,exp:o.expires_at?Date.parse(o.expires_at)/1000:null})}
     const before=dryStats(base.rec,t0);let plan=[],cur=base,curDry=before;
     if(!credits.length||!base.br.ok)return{plan,before,after:before,rec:base.rec,credits:credits.length};
     for(let it=0;it<6;it++){if(curDry.first==null)break;
-      const at=Math.max(t0,curDry.first);let best=null;
+      const dry=Math.max(t0,curDry.first);let best=null;
       for(const c of credits){if(plan.filter(p=>p.id===c.id&&p.kind===c.kind).length>=c.n)continue;
+        // A credit that expires before the dry moment is used just before it expires (or not at all).
+        if(c.exp!=null&&c.exp<=t0+60)continue;
+        const at=c.exp!=null&&dry>c.exp-RS_EXP_MARGIN?Math.max(t0,c.exp-RS_EXP_MARGIN):dry;
         const cand=[...plan,{id:c.id,kind:c.kind,at,...(c.kind==="fable"?{full:true}:{})}],r=chartForecast(now,cand),d=dryStats(r.rec,t0);
         const red=curDry.h-d.h;if(red>=1&&(!best||red>best.red+1e-6))best={c,r,d,red,cand}}
       if(!best)break;
@@ -2781,18 +2789,30 @@ function resetAdvice(a,kind,now){
     +`No ritmo ${src}${pace}, o melhor momento é logo depois de esgotar: usado antes, joga fora o que ainda restava.`;
   if(kind==="weekly"||kind==="full"||field==="w"&&kind==="fable")tip+="\nO ritmo é só desta conta; o proxy divide o uso entre as contas pela ordem de reset.";
   if(note)tip+="\n"+note;
+  // The credit expires at E: waiting past it loses the credit, so no advice may point beyond it.
+  const E=rsExpOf(a,kind);if(E!=null&&E<=t)return null;
+  if(E!=null)tip+=`\nO crédito expira ${at(E)}: depois disso ele se perde.`;
   if(kind==="session"&&lw<=.5)return{cls:"mut",text:"Não compensa: o semanal está esgotado, então o 5h recarregado não teria uso.",tip,now:false};
   if(cap<3)return{cls:"mut",text:kind==="fable"&&field==="w"?`Rende quase nada agora: o Fable gastou só ~${fmt1(fp)}% do semanal esgotado.`:"Rende quase nada: o semanal está quase no fim.",tip,now:false};
   if(!(P>=.2))return{cls:"mut",text:`Sem uso ${src}: não compensa agora.`,tip,now:false};
-  const D=R-cap/P*3600;
+  const D=R-cap/P*3600,lastUse=x=>E!=null&&E<=x?`${at(E)} (quando o crédito expira)`:at(x);
   if(left<=.5){const g=Math.min(cap,P*H);
-    if(g>=cap-.5)return{cls:"good",text:`Compensa usar agora: rende ${amt(cap)}, e no ritmo ${src}${pace} você gasta tudo antes do reset normal (rende tudo se usado até ${at(D)}).`,tip,now:true};
+    if(g>=cap-.5)return{cls:"good",text:`Compensa usar agora: rende ${amt(cap)}, e no ritmo ${src}${pace} você gasta tudo antes do reset normal (rende tudo se usado até ${lastUse(D)}).`,tip,now:true};
     if(g>=Math.max(3,cap*.3))return{cls:"warn",text:`Compensa em parte: até o reset normal (em ${fmtLeft((R-t)*1000)}) você gastaria ${amt(g)}.`,tip,now:true};
+    // Expiring before the normal reset: there is no later, better moment, so a small gain beats losing it.
+    if(E!=null&&E<R&&g>=1)return{cls:"warn",text:`Use agora: rende só ${amt(g)}, mas o crédito expira ${at(E)}, antes do reset normal, e se perde.`,tip,now:true};
+    // Expiring after the normal reset but before the window would run out again at this pace: waiting
+    // for "next week" loses it too.
+    if(E!=null&&E>=R&&g>=1&&E<R+100/P*3600)return{cls:"warn",text:`Use agora: rende só ${amt(g)}, mas o crédito expira ${at(E)}, antes de a janela esgotar de novo depois do reset normal, e se perde.`,tip,now:true};
     return{cls:"mut",text:`Não compensa: o reset normal vem em ${fmtLeft((R-t)*1000)} e no ritmo ${src} você gastaria só ${amt(g)}.`,tip,now:false}}
   const z=t+left/P*3600;
-  if(z>=R)return{cls:"mut",text:`Não precisa: no ritmo ${src}${pace} ainda sobra ~${Math.round(left-P*H)}% ${unit} no reset normal.`,tip,now:false};
+  if(z>=R)return{cls:"mut",text:`Não precisa: no ritmo ${src}${pace} ainda sobra ~${Math.round(left-P*H)}% ${unit} no reset normal.`+(E!=null&&E<R?` O crédito expira ${at(E)} sem ter onde render.`:""),tip,now:false};
+  // Expires before the window runs out: the best it can do is be used as late as possible before expiring.
+  if(E!=null&&E<z){const tE=Math.max(t,E-RS_EXP_MARGIN),leftE=Math.max(0,left-P*(tE-t)/3600),gain=Math.min(cap,P*(R-tE)/3600)-leftE;
+    if(gain>=Math.max(3,cap*.3))return{cls:"warn",text:`Expira antes de esgotar: use perto do fim, até ${at(E)}. Rende ~${Math.round(gain)}% ${unit} a mais antes do reset normal.`,tip,now:tE<=t+RS_EXP_MARGIN};
+    return{cls:"mut",text:`Vai expirar (${at(E)}) antes de compensar: no ritmo ${src}${pace} a janela não esgota até lá.`,tip,now:false}}
   const val=Math.min(cap,P*(R-z)/3600);
-  if(val>=cap-.5)return{cls:"good",text:`Espere esgotar (~${at(z)}). Usado até ${at(D)}, rende ${amt(cap)}.`,tip:tip+`\nUsar agora jogaria fora os ~${Math.round(left)}% que ainda restam.`,now:false};
+  if(val>=cap-.5)return{cls:"good",text:`Espere esgotar (~${at(z)}). Usado até ${lastUse(D)}, rende ${amt(cap)}.`,tip:tip+`\nUsar agora jogaria fora os ~${Math.round(left)}% que ainda restam.`,now:false};
   if(val>=Math.max(3,cap*.3))return{cls:"warn",text:`Espere esgotar (~${at(z)}); usado logo depois, rende ${amt(val)} antes do reset normal.`,tip,now:false};
   return{cls:"mut",text:`Não deve compensar: esgota ~${at(z)}, perto do reset normal (${at(R)}).`,tip,now:false};
 }

@@ -45,6 +45,10 @@ const (
 	// operableCap is the estimated use (in % of any window) at which an operable account leaves
 	// the rotation until a good measurement or the predicted reset.
 	operableCap = 90.0
+	// loginGrace is how long a login problem must last, with no successful request in the
+	// meantime, before the account asks to be reconnected. A single failed refresh or 401 that
+	// the next request survives does not count.
+	loginGrace = 30 * time.Minute
 	// calibTTL is how long an account's calibration is reused.
 	calibTTL = 30 * time.Minute
 	// testGap is the minimum time between two test calls of the same account.
@@ -95,6 +99,9 @@ type acctRuntime struct {
 	Paused        bool // operable and estimated at or above operableCap: out of the rotation
 	LoginProblem  string
 	LoginHint     string
+	// LoginBadSince is when the current login problem was first seen (zero without one). The
+	// account only turns "reconnect" after loginGrace without a successful request.
+	LoginBadSince time.Time
 }
 
 type calibCache struct {
@@ -137,6 +144,15 @@ func refreshDetail(msg string) string {
 		return ": refresh token inválido"
 	}
 	return ""
+}
+
+// loginBrokenFor reports whether a login problem seen since badSince counts as broken: it must
+// have lasted loginGrace and no request may have succeeded in the last loginGrace.
+func loginBrokenFor(problemSeen bool, badSince, lastOK, now time.Time) bool {
+	if !problemSeen || badSince.IsZero() || now.Sub(badSince) < loginGrace {
+		return false
+	}
+	return lastOK.IsZero() || now.Sub(lastOK) >= loginGrace
 }
 
 // isFableKey reports whether a model key names a Fable model (own allowance, not a whole-account limit).
@@ -243,9 +259,17 @@ func (t *Tracker) updateStatesLocked(auths []*coreauth.Auth, now time.Time) {
 		seen[a.ID] = true
 		prev := t.acct[a.ID]
 		e := t.entries[a.ID]
-		broken, problem := loginProblem(a, e)
-		until, models := limitedState(a, now)
+		problemSeen, problem := loginProblem(a, e)
 		lastOK, _ := h.outcomes(a.ID)
+		var badSince time.Time
+		if problemSeen {
+			badSince = now
+			if prev != nil && !prev.LoginBadSince.IsZero() {
+				badSince = prev.LoginBadSince
+			}
+		}
+		broken := loginBrokenFor(problemSeen, badSince, lastOK, now)
+		until, models := limitedState(a, now)
 		in := stateInput{
 			Disabled:     a.Disabled,
 			LoginBroken:  broken,
@@ -255,7 +279,10 @@ func (t *Tracker) updateStatesLocked(auths []*coreauth.Auth, now time.Time) {
 			LastSuccess:  lastOK,
 			Now:          now,
 		}
-		rt := &acctRuntime{State: classifyState(in), LimitedUntil: until, LimitedModels: models, LoginProblem: problem}
+		rt := &acctRuntime{State: classifyState(in), LimitedUntil: until, LimitedModels: models, LoginBadSince: badSince}
+		if broken {
+			rt.LoginProblem = problem
+		}
 		if prev != nil && prev.State == rt.State {
 			rt.Since = prev.Since
 			rt.OperableSince = prev.OperableSince
