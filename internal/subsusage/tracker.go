@@ -152,7 +152,7 @@ type Entry struct {
 	// State is the account state (see AccountState); StateUntil ends a cooldown or, for a paused
 	// operable account, is the predicted reset. Estimated is set when Windows are estimated
 	// (operable) and EstimatedFrom is the last good measurement they start from. Paused is an
-	// operable account out of the rotation (estimated at or above operableCap).
+	// operable account out of the rotation (estimated over the pause cap).
 	State         string     `json:"state,omitempty"`
 	StateSince    *time.Time `json:"state_since,omitempty"`
 	StateUntil    *time.Time `json:"state_until,omitempty"`
@@ -200,14 +200,47 @@ func (e *Entry) weekly() *Window {
 	return nil
 }
 
-func (e *Entry) resetInfo() coreauth.ResetInfo {
+// spendByLead is how long before an expiring reset credit the account should be spent down: the
+// credit must still be usable when the account runs dry.
+const spendByLead = 30 * time.Minute
+
+// spendBy is the deadline by which an account's quota is worth spending: normally its weekly
+// reset, earlier when a weekly or full reset credit expires before it (once the credit is gone
+// the quota behind it can no longer be refilled). Zero when resetAt is unknown.
+func spendBy(rc *ResetCredits, resetAt, now time.Time) time.Time {
+	if rc == nil || resetAt.IsZero() {
+		return resetAt
+	}
+	var earliest time.Time
+	for _, o := range rc.Options {
+		if (o.Kind != "weekly" && o.Kind != "full") || o.Available <= 0 || o.ExpiresAt == nil {
+			continue
+		}
+		if earliest.IsZero() || o.ExpiresAt.Before(earliest) {
+			earliest = *o.ExpiresAt
+		}
+	}
+	if earliest.IsZero() {
+		return resetAt
+	}
+	if by := earliest.Add(-spendByLead); by.After(now) && by.Before(resetAt) {
+		return by
+	}
+	return resetAt
+}
+
+func (e *Entry) resetInfo() coreauth.ResetInfo { return e.resetInfoAt(time.Now()) }
+
+func (e *Entry) resetInfoAt(now time.Time) coreauth.ResetInfo {
 	info := coreauth.ResetInfo{Exhausted: e.LimitReached}
-	now := time.Now()
 	for _, w := range e.Windows {
 		// A window whose reset time has passed is no longer exhausted.
 		// Per-model windows (e.g. Opus only) do not block the whole account.
 		if w.Kind != "model" && w.UsedPercent >= 100 && (w.ResetAt == nil || w.ResetAt.After(now)) {
 			info.Exhausted = true
+			if w.ResetAt != nil && w.ResetAt.After(info.FreeAt) {
+				info.FreeAt = *w.ResetAt
+			}
 		}
 	}
 	if w := e.weekly(); w != nil {
@@ -218,7 +251,37 @@ func (e *Entry) resetInfo() coreauth.ResetInfo {
 			info.FableExhausted = true
 		}
 	}
+	info.SpendBy = spendBy(e.ResetCredits, info.ResetAt, now)
 	return info
+}
+
+// anchorInfo builds ResetInfo from the last good measurement when the entry is missing or stale
+// (usage endpoint backing off, restart), so a window known to be full stays exhausted until its
+// reset. It never sets Paused. ok is false when the anchor says nothing useful.
+func anchorInfo(anc anchorRec, now time.Time) (coreauth.ResetInfo, bool) {
+	var info coreauth.ResetInfo
+	future := func(unix int64) (time.Time, bool) {
+		at := time.Unix(unix, 0)
+		return at, unix > 0 && at.After(now)
+	}
+	if at, ok := future(anc.WeeklyReset); ok {
+		info.ResetAt = at
+		info.SpendBy = at
+	}
+	full := func(used *float64, reset int64) {
+		if at, ok := future(reset); ok && used != nil && *used >= 100 {
+			info.Exhausted = true
+			if at.After(info.FreeAt) {
+				info.FreeAt = at
+			}
+		}
+	}
+	full(anc.Short, anc.ShortReset)
+	full(anc.Weekly, anc.WeeklyReset)
+	if _, ok := future(anc.FableReset); ok && anc.Fable != nil && *anc.Fable >= 100 {
+		info.FableExhausted = true
+	}
+	return info, !info.ResetAt.IsZero() || info.Exhausted || info.FableExhausted
 }
 
 // Tracker periodically fetches usage for all Claude and Codex credentials.
@@ -234,7 +297,12 @@ type Tracker struct {
 	cooldownCleared map[string]time.Time
 	// backoff and plans are keyed by auth ID and guarded by mu.
 	backoff map[string]backoffState
-	plans   map[string]cachedPlan
+	// claudeBackoff is the shared backoff of the Claude usage endpoint, whose 429 limit applies
+	// to this client as a whole, not to one account. While until is in the future no Claude
+	// usage is fetched; once it passed with step > 0 only one account probes, and a success
+	// clears it. Guarded by mu.
+	claudeBackoff backoffState
+	plans         map[string]cachedPlan
 	// lastFetch holds the time of the last fetch attempt per auth ID, guarded by mu.
 	lastFetch map[string]time.Time
 	// rawUsage holds the last successful Claude usage body per auth ID, guarded by mu.
@@ -288,17 +356,38 @@ func (t *Tracker) Start(manager *coreauth.Manager) {
 }
 
 func (t *Tracker) lookup(authID string) (coreauth.ResetInfo, bool) {
+	now := t.now()
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	// An operable account is routed on its estimate: paused at operableCap, exhausted at 100%.
+	e := t.entries[authID]
+	// An operable account is routed on its estimate: paused when over the cap, exhausted at 100%.
 	if rt := t.acct[authID]; rt != nil && rt.State == StateOperable && rt.Est != nil {
-		return coreauth.ResetInfo{ResetAt: rt.Est.Weekly.ResetAt, Exhausted: rt.Est.peak() >= 100, Paused: rt.Paused}, true
+		info := coreauth.ResetInfo{ResetAt: rt.Est.Weekly.ResetAt, Exhausted: rt.Est.peak() >= 100, Paused: rt.Paused}
+		info.SpendBy = info.ResetAt
+		if info.Exhausted {
+			for _, w := range []windowEstimate{rt.Est.Short, rt.Est.Weekly} {
+				if w.Used >= 100 && w.ResetAt.After(info.FreeAt) {
+					info.FreeAt = w.ResetAt
+				}
+			}
+		}
+		if e != nil {
+			info.SpendBy = spendBy(e.ResetCredits, info.ResetAt, now)
+		}
+		// The estimate has no Fable figure: it comes from the last measurement.
+		if anc, ok := t.hist().anchor(authID); ok && anc.Fable != nil && *anc.Fable >= 100 && time.Unix(anc.FableReset, 0).After(now) {
+			info.FableExhausted = true
+		}
+		return info, true
 	}
-	e, ok := t.entries[authID]
-	if !ok || len(e.Windows) == 0 || time.Since(e.DataAt) > staleAfter {
+	if e == nil || len(e.Windows) == 0 || now.Sub(e.DataAt) > staleAfter {
+		// No usable measurement: fall back on the last anchor so a full window stays exhausted.
+		if anc, ok := t.hist().anchor(authID); ok {
+			return anchorInfo(anc, now)
+		}
 		return coreauth.ResetInfo{}, false
 	}
-	return e.resetInfo(), true
+	return e.resetInfoAt(now), true
 }
 
 func (t *Tracker) loop() {
@@ -389,18 +478,25 @@ func hotIntervalFor(e *Entry) time.Duration {
 	if e == nil || len(e.Windows) == 0 {
 		return hotInterval
 	}
-	peak := 0.0
+	shared, fable := 0.0, 0.0
 	for _, w := range e.Windows {
 		if w.Kind == "short" || w.Kind == "weekly" || w.Kind == "monthly" {
-			peak = max(peak, w.UsedPercent)
+			shared = max(shared, w.UsedPercent)
 		}
 		if w.FableLimitPercent != nil {
-			peak = max(peak, *w.FableLimitPercent)
+			fable = max(fable, *w.FableLimitPercent)
 		}
 	}
-	switch {
-	case peak >= 100:
+	// A full shared window means waiting for a known reset. A full Fable allowance only blocks
+	// Fable, so it must not hide how close the shared windows are.
+	if shared >= 100 {
 		return farInterval
+	}
+	peak := shared
+	if fable < 100 {
+		peak = max(shared, fable)
+	}
+	switch {
 	case peak >= nearPercent:
 		return nearInterval
 	case peak < farPercent:
@@ -471,6 +567,7 @@ func (t *Tracker) refreshAuthsMode(ctx context.Context, force, all bool, auths [
 
 	t.mu.RLock()
 	active := t.activeIDsLocked(groups)
+	claudeBack := t.claudeBackoff
 	for _, a := range auths {
 		if a.Disabled {
 			continue
@@ -478,6 +575,10 @@ func (t *Tracker) refreshAuthsMode(ctx context.Context, force, all bool, auths [
 		prev, hasPrev := t.entries[a.ID]
 		if b, ok := t.backoff[a.ID]; ok && startedAt.Before(b.until) {
 			skipped[a.ID] = b.until
+			continue
+		}
+		if isClaudeProvider(a) && startedAt.Before(claudeBack.until) {
+			skipped[a.ID] = claudeBack.until
 			continue
 		}
 		hot := isHot(t.lastUsed(a.ID), active[a.ID], startedAt)
@@ -494,21 +595,53 @@ func (t *Tracker) refreshAuthsMode(ctx context.Context, force, all bool, auths [
 	errs := make(map[string]error)
 	attempted := make(map[string]time.Time, len(due))
 	var rest []pending
+	// After a Claude 429 the shared backoff has expired but nothing proved the limit gone: only
+	// one Claude account (the first due, hot ones first) probes; the others wait for its success.
+	claudeBlocked := false
+	if claudeBack.step > 0 {
+		probing := false
+		kept := due[:0:0]
+		for _, p := range due {
+			if isClaudeProvider(p.auth) {
+				if probing {
+					rest = append(rest, p)
+					continue
+				}
+				probing = true
+			}
+			kept = append(kept, p)
+		}
+		due = kept
+	}
+	claudeRate := make(map[string]bool)
+	attemptedAny := false
 	for i, p := range due {
-		if i > 0 {
+		if claudeBlocked && isClaudeProvider(p.auth) {
+			rest = append(rest, p)
+			continue
+		}
+		if attemptedAny {
 			if err := t.pause(ctx, fetchGap); err != nil {
-				rest = due[i:]
+				rest = append(rest, due[i:]...)
 				break
 			}
 		}
+		attemptedAny = true
 		entry, err := t.doFetch(ctx, p.auth)
 		attempted[p.auth.ID] = t.now()
 		fetched[p.auth.ID] = entry
 		if err != nil {
 			errs[p.auth.ID] = err
 			if isRateLimited(err) {
+				if isClaudeProvider(p.auth) {
+					// The Claude limit is per client: the other Claude accounts would 429 too, but
+					// Codex has its own limit and still runs this round.
+					claudeRate[p.auth.ID] = true
+					claudeBlocked = true
+					continue
+				}
 				// The limit looks per client: stop the round and leave the rest untouched.
-				rest = due[i+1:]
+				rest = append(rest, due[i+1:]...)
 				break
 			}
 		}
@@ -543,9 +676,22 @@ func (t *Tracker) refreshAuthsMode(ctx context.Context, force, all bool, auths [
 				}
 			}
 		}
+		// A Claude probe that failed without a 429 says nothing about the shared limit: drop the shared
+		// backoff so a hot account failing for another reason cannot keep the others from being fetched.
+		if err := errs[id]; err != nil && !claudeRate[id] && e.Provider == "claude" {
+			t.claudeBackoff = backoffState{}
+		}
 		switch err := errs[id]; {
 		case err == nil:
 			delete(t.backoff, id)
+			if e.Provider == "claude" {
+				t.claudeBackoff = backoffState{}
+			}
+		case claudeRate[id]:
+			step := nextBackoff(t.claudeBackoff.step)
+			until := now.Add(step)
+			t.claudeBackoff = backoffState{step: step, until: until}
+			e.RetryAt = &until
 		case isRateLimited(err):
 			step := nextBackoff(t.backoff[id].step)
 			until := now.Add(step)
@@ -596,6 +742,8 @@ func (t *Tracker) refreshAuthsMode(ctx context.Context, force, all bool, auths [
 	}
 	t.updateStatesLocked(auths, now)
 }
+
+func isClaudeProvider(a *coreauth.Auth) bool { return strings.EqualFold(a.Provider, "claude") }
 
 func (t *Tracker) hasNewAuths(auths []*coreauth.Auth) bool {
 	t.mu.RLock()

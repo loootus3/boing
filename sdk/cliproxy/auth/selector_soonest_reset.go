@@ -23,6 +23,12 @@ type ResetInfo struct {
 	// Paused reports that the tracker took the credential out of the rotation: its usage can
 	// only be estimated and the estimate reached the safety cap.
 	Paused bool
+	// SpendBy is the deadline for spending the credential's quota: its weekly reset, or earlier
+	// when a weekly/full reset credit expires first. Zero means ResetAt.
+	SpendBy time.Time
+	// FreeAt is when the last window at 100% resets, i.e. when an exhausted credential is
+	// usable again. Zero when unknown.
+	FreeAt time.Time
 }
 
 // isFableModel reports whether a model draws on the Fable-scoped weekly allowance.
@@ -47,6 +53,18 @@ func withoutPaused(auths []*Auth) []*Auth {
 	out := make([]*Auth, 0, len(auths))
 	for _, a := range auths {
 		if info, ok := lookupResetInfo(a.ID); ok && info.Paused {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// withoutExhausted drops the credentials with a fully used window.
+func withoutExhausted(auths []*Auth) []*Auth {
+	out := make([]*Auth, 0, len(auths))
+	for _, a := range auths {
+		if info, ok := lookupResetInfo(a.ID); ok && info.Exhausted {
 			continue
 		}
 		out = append(out, a)
@@ -139,6 +157,12 @@ func (s *SoonestResetSelector) Pick(ctx context.Context, provider, model string,
 	if rest := withoutPaused(usable); len(rest) > 0 {
 		usable = rest
 	}
+	// Exhausted credentials are dropped before the priority tier is chosen, like paused ones:
+	// otherwise an exhausted normal-tier credential would beat a healthy "last" one. When all are
+	// exhausted they are still tried (see SortBySoonestReset).
+	if rest := withoutExhausted(usable); len(rest) > 0 {
+		usable = rest
+	}
 	// Fable has its own weekly allowance: a credential that used all of it would only answer 429,
 	// so it is skipped for Fable while another one still has room.
 	if isFableModel(model) {
@@ -165,6 +189,7 @@ func SortBySoonestReset(auths []*Auth, now time.Time) []*Auth {
 		auth    *Auth
 		class   int
 		resetAt time.Time
+		freeAt  time.Time
 	}
 	items := make([]ranked, 0, len(auths))
 	for _, a := range auths {
@@ -176,9 +201,14 @@ func SortBySoonestReset(auths []*Auth, now time.Time) []*Auth {
 			switch {
 			case info.Exhausted:
 				item.class = 2
+				item.freeAt = info.FreeAt
 			case !info.ResetAt.IsZero() && info.ResetAt.After(now):
 				item.class = 0
 				item.resetAt = info.ResetAt
+				// An expiring reset credit makes an earlier deadline for spending the quota.
+				if info.SpendBy.After(now) && info.SpendBy.Before(info.ResetAt) {
+					item.resetAt = info.SpendBy
+				}
 			}
 		}
 		items = append(items, item)
@@ -189,6 +219,13 @@ func SortBySoonestReset(auths []*Auth, now time.Time) []*Auth {
 		}
 		if items[i].class == 0 && !items[i].resetAt.Equal(items[j].resetAt) {
 			return items[i].resetAt.Before(items[j].resetAt)
+		}
+		// Exhausted credentials: the one that comes back first goes first, unknown last.
+		if items[i].class == 2 && !items[i].freeAt.Equal(items[j].freeAt) {
+			if items[i].freeAt.IsZero() || items[j].freeAt.IsZero() {
+				return !items[i].freeAt.IsZero()
+			}
+			return items[i].freeAt.Before(items[j].freeAt)
 		}
 		return false
 	})

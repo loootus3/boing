@@ -23,7 +23,7 @@ import (
 //   - limited: the proxy paused the account after a real 429 from Anthropic (cooldown).
 //   - operable: the usage measurement fails (429 or error) but real requests on the account kept
 //     succeeding, so it stays in the normal rotation on an ESTIMATED usage until the estimate
-//     reaches operableCap in any window. It ends on a good measurement (back to ok), on a real
+//     is high enough to pause it (see usageEstimate.overCap). It ends on a good measurement (back to ok), on a real
 //     429 (limited) or when the login breaks (reconnect).
 //   - reconnect: the login or its token refresh fails; without a valid token nothing works, so a
 //     broken login never counts as operable.
@@ -42,9 +42,8 @@ const (
 	// operableRecent is how recent a successful real request must be for an account whose usage
 	// measurement fails to become operable.
 	operableRecent = 10 * time.Minute
-	// operableCap is the estimated use (in % of any window) at which an operable account leaves
-	// the rotation until a good measurement or the predicted reset.
-	operableCap = 90.0
+	// measureGrace is how young the windows of a failed poll must be to still count as measured.
+	measureGrace = 5 * time.Minute
 	// loginGrace is how long a login problem must last, with no successful request in the
 	// meantime, before the account asks to be reconnected. A single failed refresh or 401 that
 	// the next request survives does not count.
@@ -96,7 +95,7 @@ type acctRuntime struct {
 	LimitedUntil  time.Time
 	LimitedModels []string
 	Est           *usageEstimate
-	Paused        bool // operable and estimated at or above operableCap: out of the rotation
+	Paused        bool // operable and estimated over the pause cap: out of the rotation
 	LoginProblem  string
 	LoginHint     string
 	// LoginBadSince is when the current login problem was first seen (zero without one). The
@@ -218,9 +217,17 @@ func isRateLimitErr(e *coreauth.Error) bool {
 	return strings.Contains(m, "rate_limit") || strings.Contains(m, "rate limit") || strings.Contains(m, "429")
 }
 
-// measureOK reports whether e holds a fresh, successful usage measurement.
+// measureOK reports whether e holds a fresh, successful usage measurement. A failed poll that
+// still carries windows measured under measureGrace ago counts too: one 429 must not turn a
+// measured account into an estimated one.
 func measureOK(e *Entry, now time.Time) bool {
-	return e != nil && e.Error == "" && len(e.Windows) > 0 && now.Sub(e.DataAt) <= staleAfter
+	if e == nil || len(e.Windows) == 0 {
+		return false
+	}
+	if e.Error == "" {
+		return now.Sub(e.DataAt) <= staleAfter
+	}
+	return now.Sub(e.DataAt) < measureGrace
 }
 
 // calibrationFor returns an account's cached calibration, recomputing it after calibTTL.
@@ -300,7 +307,7 @@ func (t *Tracker) updateStatesLocked(auths []*coreauth.Auth, now time.Time) {
 			cal := t.calibrationForLocked(a.ID, now)
 			est := estimateUsage(anc, hasAnc, cal, now, func(from time.Time) float64 { return h.costSince(a.ID, from, now) })
 			rt.Est = &est
-			rt.Paused = est.peak() >= operableCap
+			rt.Paused = est.overCap()
 		}
 		if broken {
 			rt.LoginHint = t.loginHintLocked(a, now)
@@ -551,11 +558,11 @@ func (t *Tracker) Accounts() []AccountView {
 }
 
 // pausedUntil is the predicted reset that brings a paused account back: the reset of the
-// windows at or above operableCap (the later one when both are).
+// windows over the pause cap (the later one when both are).
 func pausedUntil(est *usageEstimate) time.Time {
 	var until time.Time
 	for _, w := range []windowEstimate{est.Short, est.Weekly} {
-		if w.Used >= operableCap && w.ResetAt.After(until) {
+		if w.overCap(est.capFactor()) && w.ResetAt.After(until) {
 			until = w.ResetAt
 		}
 	}

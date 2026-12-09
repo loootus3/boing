@@ -53,6 +53,7 @@ func TestHotIntervalFor(t *testing.T) {
 		{"middle", &Entry{Windows: []Window{{Kind: "weekly", UsedPercent: 60}}}, hotInterval},
 		{"near weekly", &Entry{Windows: []Window{{Kind: "weekly", UsedPercent: 90}}}, nearInterval},
 		{"near fable", &Entry{Windows: []Window{{Kind: "weekly", UsedPercent: 30, FableLimitPercent: pct(92)}}}, nearInterval},
+		{"fable full, 5h near", &Entry{Windows: []Window{{Kind: "short", UsedPercent: 95}, {Kind: "weekly", UsedPercent: 30, FableLimitPercent: pct(100)}}}, nearInterval},
 		{"exhausted", &Entry{Windows: []Window{{Kind: "short", UsedPercent: 100}, {Kind: "weekly", UsedPercent: 20}}}, farInterval},
 		{"model windows ignored", &Entry{Windows: []Window{{Kind: "weekly", UsedPercent: 20}, {Kind: "model", UsedPercent: 95}}}, farInterval},
 	}
@@ -169,8 +170,8 @@ func TestRefreshStopsRoundOn429(t *testing.T) {
 	if e := tr.entries["a"]; e == nil || e.RetryAt == nil || !e.RetryAt.Equal(clock.Add(firstBackoff)) {
 		t.Fatalf("entry a = %+v", e)
 	}
-	if _, ok := tr.backoff["b"]; ok {
-		t.Fatal("unreached auth was penalized")
+	if _, ok := tr.backoff["b"]; ok || tr.claudeBackoff.step != firstBackoff {
+		t.Fatal("unreached auth was penalized or shared backoff missing")
 	}
 	for _, id := range []string{"b", "c"} {
 		e := tr.entries[id]
@@ -182,16 +183,28 @@ func TestRefreshStopsRoundOn429(t *testing.T) {
 		}
 	}
 
-	// Unreached auths are still due on the next round; "a" stays in backoff.
+	// The Claude limit is shared: nothing is fetched while the shared backoff runs.
 	f.calls = nil
 	f.errs = nil
 	clock = clock.Add(time.Minute)
 	tr.refreshAuths(context.Background(), true, auths)
-	if fmt.Sprint(f.calls) != "[b c]" {
-		t.Fatalf("calls = %v", f.calls)
+	if len(f.calls) != 0 {
+		t.Fatalf("calls during shared backoff = %v", f.calls)
 	}
 	if e := tr.entries["a"]; e.RetryAt == nil {
 		t.Fatal("backoff lost")
+	}
+	// After it, one account probes; its success lets the others resume on the next round.
+	clock = clock.Add(firstBackoff)
+	tr.refreshAuths(context.Background(), true, auths)
+	if fmt.Sprint(f.calls) != "[a]" {
+		t.Fatalf("probe calls = %v", f.calls)
+	}
+	f.calls = nil
+	clock = clock.Add(loopTick)
+	tr.refreshAuths(context.Background(), true, auths)
+	if fmt.Sprint(f.calls) != "[b c]" {
+		t.Fatalf("resume calls = %v", f.calls)
 	}
 }
 

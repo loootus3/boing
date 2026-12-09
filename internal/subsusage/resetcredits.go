@@ -221,7 +221,7 @@ func (t *Tracker) RedeemResetCredit(ctx context.Context, authID, kind string) (s
 			warning = "Reset feito, mas não consegui liberar a pausa do proxy; ela termina sozinha."
 		}
 		t.markSpent(authID, grant)
-		t.refetchOne(ctx, a)
+		t.refetchOne(ctx, a, kind, outcome == ResetDone)
 	}
 	log.Infof("subsusage: %s reset credit for %s: %s", kind, authID, outcome)
 	return outcome, warning, nil
@@ -324,29 +324,83 @@ func (t *Tracker) clearPendingResetID(authID string) {
 	delete(t.resetPending, authID)
 }
 
+// clearedBy zeroes, in a copy of the windows, what a redeemed reset of the given kind clears.
+func clearedBy(kind string, windows []Window) []Window {
+	out := append([]Window(nil), windows...)
+	for i := range out {
+		w := &out[i]
+		switch w.Kind {
+		case "short":
+			if kind == "session" || kind == "full" {
+				w.UsedPercent = 0
+			}
+		case "weekly", "monthly":
+			if kind == "weekly" || kind == "full" {
+				w.UsedPercent = 0
+			}
+		}
+		if (kind == "fable" || kind == "full") && w.FableLimitPercent != nil {
+			z := 0.0
+			w.FableLimitPercent = &z
+		}
+	}
+	return out
+}
+
 // refetchOne fetches one account's usage right away and stores it, so the page shows the cleared
-// windows without waiting for the next round.
-func (t *Tracker) refetchOne(ctx context.Context, a *coreauth.Auth) {
+// windows without waiting for the next round. The cached windows are zeroed first: when the
+// refetch fails (usage 429) the old 100% would otherwise keep routing the account as exhausted
+// although the reset was just confirmed.
+// zero is false for "already redeemed": the reset may be old and the account used since, so the cached
+// windows are only replaced by a real refetch.
+func (t *Tracker) refetchOne(ctx context.Context, a *coreauth.Auth, kind string, zero bool) {
 	t.refreshMu.Lock()
 	defer t.refreshMu.Unlock()
+	t.mu.Lock()
+	now := t.now()
+	if prev := t.entries[a.ID]; prev != nil && zero {
+		ne := *prev
+		ne.Windows = clearedBy(kind, prev.Windows)
+		ne.DataAt = now
+		ne.Error = ""
+		ne.RetryAt = nil
+		ne.LimitReached = false
+		t.putEntryLocked(a.ID, &ne)
+		t.hist().recordAnchor(&ne, now)
+	}
+	delete(t.backoff, a.ID)
+	delete(t.lastFetch, a.ID)
+	auths := []*coreauth.Auth{a}
+	if t.manager != nil {
+		auths = trackedAuths(t.manager.List())
+	}
+	t.updateStatesLocked(auths, now)
+	t.mu.Unlock()
+
 	e, err := t.doFetch(ctx, a)
 	if err != nil || e == nil {
 		return
 	}
 	t.mu.Lock()
-	now := t.now()
-	next := make(map[string]*Entry, len(t.entries))
-	for id, v := range t.entries {
-		next[id] = v
-	}
-	next[a.ID] = e
-	t.entries = next
+	now = t.now()
+	t.putEntryLocked(a.ID, e)
 	if t.lastFetch == nil {
 		t.lastFetch = make(map[string]time.Time)
 	}
 	t.lastFetch[a.ID] = now
 	t.mu.Unlock()
-	defaultHistory.recordQuota(e, now)
+	t.hist().recordQuota(e, now)
+	t.hist().recordAnchor(e, now)
+}
+
+// putEntryLocked replaces one entry on a copy of the map, so readers of the old one are unaffected.
+func (t *Tracker) putEntryLocked(id string, e *Entry) {
+	next := make(map[string]*Entry, len(t.entries)+1)
+	for id, v := range t.entries {
+		next[id] = v
+	}
+	next[id] = e
+	t.entries = next
 }
 
 // markSpent takes one use off the cached balance of a grant right after it is redeemed, so a

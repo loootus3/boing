@@ -1,6 +1,7 @@
 package subsusage
 
 import (
+	"math"
 	"sort"
 	"time"
 )
@@ -42,6 +43,10 @@ type anchorRec struct {
 	Weekly      *float64 `json:"w,omitempty"`
 	ShortReset  int64    `json:"sr,omitempty"`
 	WeeklyReset int64    `json:"wr,omitempty"`
+	// Fable and FableReset are the use (%) and reset time (unix s) of Fable's own weekly
+	// allowance, kept so its exhaustion survives losing the entry (operable, backoff, restart).
+	Fable      *float64 `json:"f,omitempty"`
+	FableReset int64    `json:"fr,omitempty"`
 }
 
 // anchorFromEntry builds the anchor of a freshly and successfully fetched entry.
@@ -65,6 +70,13 @@ func anchorFromEntry(e *Entry, now time.Time) *anchorRec {
 				a.Weekly = &v
 				if w.ResetAt != nil {
 					a.WeeklyReset = w.ResetAt.Unix()
+				}
+				if w.FableLimitPercent != nil {
+					f := *w.FableLimitPercent
+					a.Fable = &f
+					if w.FableResetAt != nil {
+						a.FableReset = w.FableResetAt.Unix()
+					}
 				}
 			}
 		}
@@ -183,8 +195,8 @@ func (h *History) costSince(authID string, from, now time.Time) float64 {
 
 // calibration is the %/USD factor of a credential's 5h and weekly windows.
 type calibration struct {
-	Short, Weekly       float64
-	ShortOK, WeeklyOK   bool // calibrated from at least calibMinPairs measurement pairs
+	Short, Weekly           float64
+	ShortOK, WeeklyOK       bool // calibrated from at least calibMinPairs measurement pairs
 	ShortPairs, WeeklyPairs int
 }
 
@@ -257,7 +269,10 @@ func calibrateRatios(points []quotaPoint, hours map[int64]*hourStat, get func(qu
 
 // windowEstimate is the estimated use of one window.
 type windowEstimate struct {
-	Used    float64
+	Used float64
+	// Base is the part of Used that was measured (the anchor's used %), as opposed to the part
+	// estimated from the cost spent since.
+	Base    float64
 	ResetAt time.Time // zero when unknown
 }
 
@@ -285,7 +300,17 @@ func estimateWindow(used float64, hasUsed bool, at, reset time.Time, dur time.Du
 		// Nothing usable to start from: assume the whole window was spent through the proxy.
 		return windowEstimate{Used: clamp(cost(now.Add(-dur)) * factor)}
 	}
-	return windowEstimate{Used: clamp(used + cost(at)*factor), ResetAt: reset}
+	return windowEstimate{Used: clamp(used + cost(at)*factor), Base: clamp(used), ResetAt: reset}
+}
+
+// overCapMargin bounds the safety margin added to an estimate: never stricter than the old fixed 90% cap.
+const overCapMargin = 10.0
+
+// overCap reports whether the window should pause the account: the measured part counts as is and
+// only the estimated part is inflated by k (capped at overCapMargin points), so a measured 92% is
+// not paused by itself and a window estimated from zero still runs up to 90%.
+func (w windowEstimate) overCap(k float64) bool {
+	return w.Used+math.Min((k-1)*(w.Used-w.Base), overCapMargin) >= 100
 }
 
 // usageEstimate is the estimated use of an account's 5h and weekly windows.
@@ -298,6 +323,21 @@ type usageEstimate struct {
 // peak returns the highest estimated use.
 func (u usageEstimate) peak() float64 {
 	return max(u.Short.Used, u.Weekly.Used)
+}
+
+// capFactor is how much the estimated (not measured) part of a window is inflated before it is
+// compared with 100%: the estimate is less certain without a calibration.
+func (u usageEstimate) capFactor() float64 {
+	if u.Calibrated {
+		return 1.5
+	}
+	return 2
+}
+
+// overCap reports whether any window is estimated high enough to pause the account.
+func (u usageEstimate) overCap() bool {
+	k := u.capFactor()
+	return u.Short.overCap(k) || u.Weekly.overCap(k)
 }
 
 // estimateUsage estimates an account's windows from its anchor and the cost since.
