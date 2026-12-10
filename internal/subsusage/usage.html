@@ -441,6 +441,8 @@ body.tl-panning,body.tl-panning *{cursor:grabbing!important;user-select:none}
 .tl-chip.rs{border-color:var(--st-good);border-width:1.5px}
 .tl-leg i.rs{height:0;background:none;border-top:2px dashed var(--st-good);border-radius:0}
 .tl-plot .gnow{stroke:var(--muted-foreground);stroke-width:1;opacity:.7}
+.tl-expl{position:absolute;width:0;border-left:1.5px dashed var(--st-warn);transform:translateX(-50%);pointer-events:none;z-index:1;opacity:.85}
+.tl-expt{position:absolute;z-index:3;font-size:11.5px;line-height:15px;font-weight:600;color:var(--st-warn);white-space:nowrap;padding:0 5px;background:var(--card);border:1px solid color-mix(in srgb,var(--st-warn) 45%,transparent);border-radius:4px;cursor:help}
 .tl-nowl{position:absolute;top:0;transform:translateX(-50%);z-index:1;font-size:11.5px;line-height:15px;color:var(--muted-foreground);pointer-events:none;white-space:nowrap;padding:0 4px;background:var(--card);border-radius:4px}
 .tl-leg i.proj{height:0;background:none;border-top:2px dashed var(--claude);border-radius:0}
 .tl-gap{position:absolute;z-index:1;height:8px;border:1.5px solid var(--muted-foreground);border-bottom:0;border-radius:2px 2px 0 0;opacity:.8;cursor:help}
@@ -2056,6 +2058,16 @@ function renderTimeline(){
       boxes.push({l,r:l+w,t:top});if(l+w>W-150)capHit=true;
       ov+=`<div class="tl-zero" tabindex="0" style="top:${top}px;left:${l.toFixed(1)}px" data-tip="${esc(`Todas as contas sem cota de ${hm(z.s)} até ${hm(z.e)}${z.open?" (próximo reset, depois do fim do gráfico)":""}`)}"><b>${ICON_X}${esc(txt)}</b></div>`}
     if(capHit)ov+=`<style>#tlPlot .tl-capl:not(.safe){display:none}</style>`}
+  // Reset credits that expire inside the view: a dashed line at the expiry and "reset expira <hora>" at the bottom.
+  {const ex=new Map();
+    for(const a of accs)for(const o of (a.reset_credits&&a.reset_credits.options)||[]){if(!(o.available>0)||!o.expires_at)continue;
+      const t=Math.round(Date.parse(o.expires_at)/60e3)*60;if(!(t>t0&&t>=V0&&t<=V1))continue;
+      const g=ex.get(t)||{n:0,l:[]};g.n+=o.available;g.l.push(`${shortN(a)}: ${o.label}${o.available>1?` ×${o.available}`:""}`);ex.set(t,g)}
+    // Labels close in time stack upwards instead of covering each other.
+    const put=[];
+    for(const [t,g] of [...ex].sort((a,b)=>a[0]-b[0])){const x=P(t)/100*W,txt=`⌛ ${g.n===1?"reset expira":g.n+" resets expiram"} ${hm(t)}`,w=Math.round(txt.length*7.2+14),l=Math.max(0,Math.min(W-w,x-w/2));
+      let row=0;while(put.some(b=>b.row===row&&l<b.r+6&&l+w>b.l-6))row++;put.push({l,r:l+w,row});
+      ov+=`<i class="tl-expl" style="left:${P(t).toFixed(2)}%;top:16px;height:${(BOT-16).toFixed(1)}px"></i><div class="tl-expt" tabindex="0" style="left:${l.toFixed(1)}px;top:${(BOT-22-row*20).toFixed(1)}px" data-tip="${esc(`Créditos de reset que expiram ${hm(t)} se não forem usados:\n${g.l.join("\n")}`)}">${esc(txt)}</div>`}}
   // Reset credits of the optimal plan: where to redeem each one.
   if(rsP)for(const r of rsP.rec.redeemed||[]){if(r.ta<V0||r.ta>V1)continue;const a=accs.find(x=>x.auth_id===r.id);if(!a)continue;
     const x=P(r.ta)/100*W,yt2=Y(r.top),txt=`↻ ${lbl(a)} +${Math.round(r.gain)}%`;
@@ -3170,8 +3182,8 @@ $("#refreshBtn").addEventListener("click",manualRefresh);
 /* ---- reset credits: rows shared by the modal and the card popover ---- */
 // One row per kind; using one asks for confirmation first: one step when the advice says it pays off now; otherwise a
 // warning first, then a last step with the buttons swapped, so a hurried click lands on Cancelar.
-function rsRowsHtml(a,now){
-  const opts=(a.reset_credits&&a.reset_credits.options)||[],here=rsFor===a.auth_id;
+function rsRowsHtml(a,now,only){
+  const opts=((a.reset_credits&&a.reset_credits.options)||[]).filter(o=>!only||o.kind===only),here=rsFor===a.auth_id;
   const rows=opts.map(o=>{const mine=rsBusyId===a.auth_id,ask=here&&rsAsk===o.kind&&!rsBusy,busy=mine&&rsBusy===o.kind,
     exp=o.expires_at?` · expira em ${fmtLeft(new Date(o.expires_at)-now)}`:"",ad=o.available>0?resetAdvice(a,o.kind,now):null;
     const worth=!!(ad&&ad.now),why=ad?ad.text:"Sem dados de uso para saber se compensa agora.",kd=esc(o.kind);
@@ -3202,16 +3214,22 @@ const rsRender=()=>{if(modalId)renderModal();else if(rsPopId)renderRsPop()};
 function rsChipHtml(a,now){
   const opts=((a.reset_credits&&a.reset_credits.options)||[]).filter(o=>o.available>0);if(!opts.length)return"";
   const n=opts.reduce((t,o)=>t+o.available,0),good=opts.some(o=>{const ad=resetAdvice(a,o.kind,now);return ad&&ad.now});
-  const tip=opts.map(o=>`${o.label}: ${o.available}${o.expires_at?` · expira em ${fmtLeft(Date.parse(o.expires_at)-now)}`:""}`).join("\n")+(good?"\nCompensa usar agora.":"")+"\n\nClique para usar (pede confirmação).";
+  const tip=opts.map(o=>`${o.label}: ${o.available}${o.expires_at?` · expira em ${fmtLeft(Date.parse(o.expires_at)-now)}`:""}`).join("\n")+(good?"\nCompensa usar agora.":"")+`\n\nClique para usar o que vence primeiro (${rsSoonest(a).label}); pede confirmação.`;
   return `<button type="button" class="rs-chip${good?" good":""}" data-rspop="${esc(a.auth_id)}" aria-haspopup="dialog" aria-expanded="false" aria-label="${esc(`Resets: ${n} ${n===1?"disponível":"disponíveis"}. Abrir para usar`)}" data-tip="${esc(tip)}">${ICON_RESET}<span class="tabular">${n}</span></button>`;
 }
-let rsPopId=null;
+// The credit the card chip redeems: the one that expires first (credits without an expiry last).
+function rsSoonest(a){const opts=((a.reset_credits&&a.reset_credits.options)||[]).filter(o=>o.available>0);
+  const e=o=>{const t=o.expires_at?Date.parse(o.expires_at):NaN;return isFinite(t)?t:Infinity};
+  return opts.reduce((b,o)=>!b||e(o)<e(b)?o:b,null)}
+let rsPopId=null,rsPopKind=null;
 const rsChipOf=id=>[...document.querySelectorAll("#accts [data-rspop]")].find(b=>b.dataset.rspop===id);
 function openRsPop(id){
   if(rsPopId===id){closeRsPop(true);return}
-  closeRsPop();rsPopId=id;rsFor=id;rsAsk=null;rsSure=false;rsMsg=null;hideTip();
+  // Straight to the confirmation of the credit that expires first; the steps are the modal's.
+  const a=claudeAccs().find(x=>x.auth_id===id),o=a&&rsSoonest(a);if(!o)return;
+  closeRsPop();rsPopId=id;rsPopKind=o.kind;rsFor=id;rsAsk=o.kind;rsStep();rsMsg=null;hideTip();
   const p=$("#rsPop");p.dataset.key="";p.hidden=false;renderRsPop();
-  const f=p.querySelector("[data-rs]")||p.querySelector("[data-rsp-close]");if(f)f.focus({preventScroll:true});
+  const f=p.querySelector("[data-rs-no]")||p.querySelector("[data-rsp-close]");if(f)f.focus({preventScroll:true});
 }
 function closeRsPop(focus){
   if(!rsPopId)return;const id=rsPopId;rsPopId=null;if(rsFor===id){rsAsk=null;rsSure=false;rsMsg=null}
@@ -3220,8 +3238,8 @@ function closeRsPop(focus){
 }
 function renderRsPop(){
   if(!rsPopId)return;const a=claudeAccs().find(x=>x.auth_id===rsPopId);if(!a){closeRsPop();return}
-  const p=$("#rsPop"),rows=rsRowsHtml(a,Date.now());
-  const m=`<div class="rsp-h"><span>Resets · ${esc(dispName(a))}</span><button type="button" class="md-close" data-rsp-close aria-label="Fechar">${ICON_CLOSE}</button></div>${rows||`<div class="rsp-e">Nenhum crédito disponível.</div>`}`;
+  const p=$("#rsPop"),rows=rsRowsHtml(a,Date.now(),rsPopKind);
+  const m=`<div class="rsp-h"><span>Reset que vence primeiro · ${esc(dispName(a))}</span><button type="button" class="md-close" data-rsp-close aria-label="Fechar">${ICON_CLOSE}</button></div>${rows||`<div class="rsp-e">Nenhum crédito disponível.</div>`}`;
   if(p.dataset.key!==m){
     // Re-rendering replaces the focused button: move the focus to the new step's first button.
     const had=p.contains(document.activeElement);p.dataset.key=m;p.innerHTML=m;
