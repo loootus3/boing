@@ -1255,7 +1255,7 @@ function simulate(accs,perHour,now,rec,info,ext,shape,resets){
   const flefts=()=>{const o=new Array(accs.length).fill(null);for(const p of pool)if(p.fallow)o[p.i]=Math.max(0,p.fab/p.fallow*100);return o};
   const push=(tt,v,l)=>{rec.ts.push(tt);rec.tot.push(v);rec.lefts.push(l||lefts());rec.flefts.push(flefts())},lastT=()=>rec.ts[rec.ts.length-1];
   pool.sort(useOrder);
-  if(rec){rec.ts=[];rec.tot=[];rec.lefts=[];rec.flefts=[];rec.events=[];rec.use=[];rec.redeemed=[];rec.cap=pool.length*100;rec.hz=hz;push(t,total())}
+  if(rec){rec.ts=[];rec.tot=[];rec.lefts=[];rec.flefts=[];rec.events=[];rec.use=[];rec.redeemed=[];rec.unmet=0;rec.cap=pool.length*100;rec.hz=hz;push(t,total())}
   const rq=(resets||[]).slice().sort((a,b)=>a.at-b.at);
   for(let h=0;h<cap;h++){
     if(first<Infinity&&(!rec||h>=hz)&&infoDone(h)&&!rq.length)break;
@@ -1267,11 +1267,12 @@ function simulate(accs,perHour,now,rec,info,ext,shape,resets){
       // pace could burn between now and the redemption counts, not the whole allowance.
       if(r.kind==="fable"){if(p.fallow){
         const burn=Math.min(p.fab,p.left,perHour*Math.max(0,r.at-t0)/3600);gain=Math.min(100-p.left,(p.fallow-p.fab)+(r.full?burn:0));p.fab=p.fallow;p.nofab=true}}
-      else if(r.kind==="weekly"||r.kind==="full"){gain=100-p.left;if(r.kind==="full"){p.s5=100;p.t5=null}}
+      // A refilled weekly window ends the hold: the account was held because that window was spent.
+      else if(r.kind==="weekly"||r.kind==="full"){gain=100-p.left;p.hold=0;if(r.kind==="full"){p.s5=100;p.t5=null}}
       p.left+=gain;
       // Drawn as a step at the start of the hour (the run's previous point): the line jumps straight up.
       if(rec&&h<hz){const ta=lastT();rec.redeemed.push({...r,gain,i:p.i,ta,top:total()});push(ta+1,total())}}
-    for(const p of pool)while(p.reset<=t){p.nofab=false;
+    for(const p of pool)while(p.reset<=t){p.nofab=false;p.hold=0;
       if(info&&!p.fr&&h<IH){p.fr=true;info[p.a.auth_id]={before:p.left,at:p.reset,zero:p.zero==null?null:p.zero}}
       evs.push({t,at:p.reset,a:p.a,i:p.i,gain:100-p.left,before:p.left});p.left=100;p.reset+=p.period}
     for(const p of pool)while(p.fres<=t){
@@ -1311,6 +1312,9 @@ function simulate(accs,perHour,now,rec,info,ext,shape,resets){
     // Outside-the-proxy use alone can also empty the pool (the router's share may be 0).
     // Fable demand left unserved while weekly quota remains does not end the runway; with the pool empty, any does.
     const unserved=ph-drawn;
+    // Demand left unserved (weekly %), what the reset plan minimises: hours without quota alone would favour
+    // spending a credit overnight, when the slow pace makes the same % last more hours.
+    if(rec&&h<hz&&unserved>1e-9)rec.unmet+=unserved;
     if(first===Infinity&&unserved<=1e-9&&ext&&total()<=1e-9)first=h+1;
     if(unserved>1e-9&&first===Infinity&&total()<=1e-9){
       first=h+drawn/ph;
@@ -1483,7 +1487,7 @@ function resetPlan(now,opts){
   return memo("rsplan"+(nu?"N":""),[...simDeps(now),nu?"":tlo.scen,nu?"":[...tlo.hide].join(",")],()=>{
     const base=chartForecast(now,null,nu),t0=now/1000,credits=[];
     for(const a of base.accs){const rc=a.reset_credits;for(const o of (rc&&rc.options)||[])if(o.available>0&&RS_PLAN_KINDS[o.kind])credits.push({id:a.auth_id,kind:o.kind,n:o.available,a,exp:o.expires_at?Date.parse(o.expires_at)/1000:null})}
-    const before=dryStats(base.rec,t0);let plan=[],cur=base,curDry=before;
+    const before=dryStats(base.rec,t0);let plan=[],cur=base,curDry=before,curUn=base.rec.unmet||0;
     const ok=base.br.ok;
     if(!credits.length||!ok)return{plan,before,after:before,rec:base.rec,credits:credits.length,ok};
     for(let it=0;it<6;it++){if(curDry.first==null)break;
@@ -1497,9 +1501,13 @@ function resetPlan(now,opts){
           const dry=Math.max(t0,st),at=c.exp!=null&&dry>c.exp-RS_EXP_MARGIN?Math.max(t0,c.exp-RS_EXP_MARGIN):dry;
           if(seen.has(at))continue;seen.add(at);
           const cand=[...plan,{id:c.id,kind:c.kind,at,...(c.kind==="fable"?{full:true}:{})}],r=chartForecast(now,cand,nu),d=dryStats(r.rec,t0);
-          const red=curDry.h-d.h;if(red>=1&&(!best||red>best.red+1e-6))best={c,r,d,red,cand}}}
+          // Scored by the demand it serves; within 5% of the best (about an hour of pace: the hourly steps alone move
+          // a few %), the earlier spot wins: a credit is used when the pool first runs dry, not held to its expiry.
+          // It must still remove at least 1h without quota.
+          const red=curDry.h-d.h,sc=curUn-(r.rec.unmet||0);
+          if(red>=1&&sc>0&&(!best||sc>best.sc+5||(sc>best.sc-5&&at<best.at)))best={c,r,d,red,sc,cand,at}}}
       if(!best)break;
-      plan=best.cand;cur=best.r;curDry=best.d}
+      plan=best.cand;cur=best.r;curDry=best.d;curUn=best.r.rec.unmet||0}
     const red=cur.rec.redeemed||[];
     plan=plan.map(p=>{const g=red.find(x=>x.id===p.id&&x.kind===p.kind&&x.at===p.at);return{...p,gain:g?g.gain:0,label:RS_PLAN_KINDS[p.kind]}});
     return{plan,before,after:curDry,rec:cur.rec,credits:credits.length,ok}})}
@@ -2067,6 +2075,7 @@ function renderTimeline(){
     const put=[];
     for(const [t,g] of [...ex].sort((a,b)=>a[0]-b[0])){const x=P(t)/100*W,txt=`⌛ ${g.n===1?"reset expira":g.n+" resets expiram"} ${hm(t)}`,w=Math.round(txt.length*7.2+14),l=Math.max(0,Math.min(W-w,x-w/2));
       let row=0;while(put.some(b=>b.row===row&&l<b.r+6&&l+w>b.l-6))row++;put.push({l,r:l+w,row});
+      boxes.push({l,r:l+w,t:BOT-22-row*20});
       ov+=`<i class="tl-expl" style="left:${P(t).toFixed(2)}%;top:16px;height:${(BOT-16).toFixed(1)}px"></i><div class="tl-expt" tabindex="0" style="left:${l.toFixed(1)}px;top:${(BOT-22-row*20).toFixed(1)}px" data-tip="${esc(`Créditos de reset que expiram ${hm(t)} se não forem usados:\n${g.l.join("\n")}`)}">${esc(txt)}</div>`}}
   // Reset credits of the optimal plan: where to redeem each one.
   if(rsP)for(const r of rsP.rec.redeemed||[]){if(r.ta<V0||r.ta>V1)continue;const a=accs.find(x=>x.auth_id===r.id);if(!a)continue;
