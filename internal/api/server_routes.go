@@ -58,12 +58,13 @@ func (s *Server) setupRoutes() {
 
 	s.engine.GET("/management.html", s.serveManagementControlPanel)
 	subsusage.Register(s.engine, subsusage.Handlers{
-		LoginClaude: s.mgmt.RequestAnthropicToken,
-		LoginCodex:  s.mgmt.RequestCodexToken,
-		LoginStatus: s.mgmt.GetAuthStatus,
-		Callback:    s.mgmt.PostOAuthCallback,
-		PatchFields: s.mgmt.PatchAuthFileFields,
-		DeleteFile:  s.mgmt.DeleteAuthFile,
+		LoginClaude:  s.mgmt.RequestAnthropicToken,
+		LoginCodex:   s.mgmt.RequestCodexToken,
+		LoginStatus:  s.mgmt.GetAuthStatus,
+		Callback:     s.mgmt.PostOAuthCallback,
+		PatchFields:  s.mgmt.PatchAuthFileFields,
+		DeleteFile:   s.mgmt.DeleteAuthFile,
+		OpenCodeKeys: s.openCodeKeys,
 	})
 	s.mgmt.SetAPICallCache(subsusage.Default().CachedAPICall)
 	// Start history first so the tracker's first quota samples are not overwritten by load.
@@ -1374,4 +1375,32 @@ func homeModelInt64Value(model map[string]any, keys ...string) int64 {
 		}
 	}
 	return 0
+}
+
+// openCodeKeys lists the configured OpenCode Go accounts (openai-compatibility entries named
+// "opencode-go-*" with an API key), highest priority first. It reads the live config on every call.
+func (s *Server) openCodeKeys() []subsusage.OpenCodeKey {
+	cfg := s.getConfig()
+	if cfg == nil {
+		return nil
+	}
+	var out []subsusage.OpenCodeKey
+	for _, p := range cfg.OpenAICompatibility {
+		if !strings.HasPrefix(p.Name, "opencode-go-") {
+			continue
+		}
+		for _, e := range p.APIKeyEntries {
+			if k := strings.TrimSpace(e.APIKey); k != "" {
+				out = append(out, subsusage.OpenCodeKey{Name: p.Name, Priority: p.Priority, Key: k})
+				break
+			}
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Priority != out[j].Priority {
+			return out[i].Priority > out[j].Priority
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
 }

@@ -732,6 +732,21 @@ body.mini{overflow:hidden}
 .acct-ren svg.i{width:14px;height:14px}
 .rn-in{flex:1 1 auto;min-width:0;height:28px;padding:0 8px;border:1px solid var(--input,var(--border));border-radius:6px;background:var(--background);color:var(--foreground);font:inherit;font-size:13px}
 .rn-in:focus{outline:2px solid var(--focus);outline-offset:0;border-color:transparent}
+/* OpenCode Go view */
+body.oc main>:not(#secOc):not(#toast),body.oc #refreshBtn{display:none!important}
+.tb-sw svg.i,.tb-sw svg.logo{width:14px;height:14px}
+.tb-sw svg.logo{fill:currentColor}
+#secOc{display:flex;flex-direction:column;gap:40px}
+#secOc .oc-blk{display:flex;flex-direction:column;gap:14px}
+.oc-m{display:flex;flex-direction:column;gap:5px}
+.oc-m .l{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;color:var(--muted-foreground)}
+.oc-m .l b{color:var(--foreground);font-weight:500}
+.oc-m .s{font-size:12px;color:var(--muted-foreground);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.oc-foot{font-size:12px;color:var(--muted-foreground);display:flex;gap:8px;flex-wrap:wrap}
+.oc-foot .err{color:var(--error-foreground)}.oc-foot .old{color:var(--warning-foreground)}
+.oc-empty{padding:40px 24px;text-align:center;font-size:13px;color:var(--muted-foreground)}
+#ocPlot .ln{vector-effect:non-scaling-stroke}
+#ocPlot .ln.wk{stroke-width:1;stroke-dasharray:4 4;opacity:.45}
 </style>
 </head>
 <body>
@@ -741,6 +756,7 @@ body.mini{overflow:hidden}
   <span class="live" id="live"><i></i><span id="liveTxt">carregando…</span></span>
   <button type="button" class="btn sm tb-ref" id="refreshBtn" data-tip="Buscar o uso de todas as contas agora (no máximo 1 vez por minuto)"><svg class="i" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg><span class="lbl">Atualizar</span></button>
   <a class="btn sm" href="/accounts" style="text-decoration:none">Contas</a>
+  <button type="button" class="btn sm tb-sw" id="ocToggle"></button>
   <div class="spacer"></div>
 </div></header>
 <main>
@@ -757,6 +773,8 @@ body.mini{overflow:hidden}
     <div class="card tile" id="tCap"></div>
     <div class="card tile" id="tRun"></div>
   </section>
+
+  <section id="secOc" hidden></section>
 
   <section class="blk" id="emptyState" hidden>
     <div class="card empty-state"><span id="emptyLogo" style="display:flex"></span><h2>Nenhuma conta Claude conectada</h2>
@@ -3578,6 +3596,145 @@ if(MINI){document.body.classList.add("mini","ready");
 if(!MINI&&(!DEMO||DEMO_MODE==="loading"))renderSkeleton();
 load(false);setInterval(()=>{if(!document.hidden)load(false,true)},45000);
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)load(false,true)});
+
+/* ---- OpenCode Go view ---- */
+const OC={on:false,data:null,err:"",timer:0};
+const OC_ICON='<svg class="i" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="1.5"/><rect x="9" y="9" width="6" height="6" fill="currentColor" stroke="none"/></svg>';
+const OC_NOACC="Nenhuma conta OpenCode Go configurada";
+function ocFake(){
+  const n=Date.now(),S=Math.floor(n/1000),pts=[[],[]];
+  for(let t=S-7*86400;t<=S;t+=600){
+    const k=(t-(S-7*86400))/3600;
+    const r1=Math.min(100,Math.round(((k%5)/5)*130)),w1=Math.min(100,Math.round(((k%168)/168)*60));
+    const r2=Math.round(((k+2)%5)/5*45),w2=Math.min(100,Math.round(((k%168)/168)*75));
+    pts[0].push([t,r1,w1,21]);pts[1].push([t,r2,w2,40]);
+  }
+  const iso=ms=>new Date(n+ms).toISOString();
+  return {configured:true,now:iso(0),history:{"opencode-go-1":pts[0],"opencode-go-2":pts[1]},accounts:[
+    {id:"opencode-go-1",label:"Conta 1",priority:2,rolling:{status:"rate-limited",percent:100,resetsAt:iso(62*60e3)},weekly:{status:"ok",percent:42,resetsAt:iso(3.2*864e5)},monthly:{status:"ok",percent:21,resetsAt:iso(18*864e5)},updated:iso(-2*60e3),stale:false,error:""},
+    {id:"opencode-go-2",label:"Conta 2",priority:1,rolling:{status:"ok",percent:30,resetsAt:iso(3.5*3600e3)},weekly:{status:"ok",percent:55,resetsAt:iso(3.2*864e5)},monthly:{status:"ok",percent:40,resetsAt:iso(18*864e5)},updated:iso(-2*60e3),stale:false,error:""}]};
+}
+async function ocLoad(){
+  if(!OC.on)return;
+  if(DEMO){OC.data=ocFake();OC.err="";ocRender();return}
+  try{
+    const r=await fetch("/usage/api/opencode",{cache:"no-store"});
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    OC.data=await r.json();OC.err="";
+  }catch(e){OC.err=e.message}
+  ocRender();
+}
+function ocSetView(on){
+  if(MINI)return;
+  OC.on=on;document.body.classList.toggle("oc",on);
+  $("#secOc").hidden=!on;
+  $(".tb-title").textContent=on?"Uso do OpenCode Go":"Uso do Claude";
+  const b=$("#ocToggle");
+  b.innerHTML=on?LOGO.claude+'<span class="lbl">Claude</span>':OC_ICON+'<span class="lbl">OpenCode</span>';
+  b.dataset.tip=on?"Voltar ao uso do Claude":"Ver o uso do OpenCode Go";
+  clearInterval(OC.timer);hideTip();
+  if(on){ocRender();ocLoad();OC.timer=setInterval(()=>{if(!document.hidden)ocLoad()},60000)}
+  else window.dispatchEvent(new Event("resize"));
+}
+const ocUsed=a=>Math.max(a.rolling.percent||0,a.weekly.percent||0,a.monthly.percent||0);
+const ocLimited=w=>w&&(w.status!=="ok"||(w.percent||0)>=100);
+const ocWhen=d=>`${fmtWd(d)}, ${fmtHour(d)}`;
+function ocRender(){
+  const box=$("#secOc"),d=OC.data;
+  if(!d){box.innerHTML=`<div class="card oc-empty">${OC.err?esc("Falha ao carregar: "+OC.err):"Carregando…"}</div>`;return}
+  const accs=d.accounts||[];
+  if(!d.configured||!accs.length){
+    box.innerHTML=`<div class="card empty-state"><span style="display:flex">${LOGO.claude.replace("logo claude","logo")}</span><h2>${OC_NOACC}</h2><p>No Aurora, rode <code>~/cliproxyapi/opencode-go.sh add</code> e cole a chave da API do OpenCode Go.</p></div>`;
+    return;
+  }
+  const now=Date.now(),col=i=>`var(--acc-${i%6+1})`;
+  const live=accs.filter(a=>a.updated);
+  // Each account counts as 100%; the total goes up to N×100%.
+  const left=a=>Math.max(0,100-ocUsed(a)),sum=live.reduce((t,a)=>t+left(a),0),cap=live.length*100;
+  const blocks=live.map(a=>({a,i:accs.indexOf(a)})).filter(x=>left(x.a)>0).map(x=>`<i data-tip="${esc(x.a.label+"\n"+left(x.a)+"% disponível")}" style="flex:${left(x.a)} 1 0;--c:${col(x.i)}"></i>`).join("");
+  const track=cap-sum>0?`<i class="track" style="flex:${cap-sum} 1 0"></i>`:"";
+  const t1=live.length?`<div class="k">Disponível agora</div><div class="hnum tabular">${Math.round(sum)}%<small>de ${live.length}×100%</small></div><div class="segbar">${blocks}${track}</div>`
+    :`<div class="k">Disponível agora</div><div class="hnum">—</div><div class="sub">Sem dados ainda.</div>`;
+  let next=null;
+  for(const a of live)for(const w of [a.rolling,a.weekly,a.monthly]){
+    const t=Date.parse(w.resetsAt);
+    if(ocLimited(w)&&t>now&&(!next||t<next.t))next={t,a};
+  }
+  const t2=`<div class="k">Próxima liberação</div>`+(next
+    ?`<div class="hnum tabular">${fmtLeft(next.t-now)}</div><div class="sub">${esc(ocWhen(new Date(next.t)))} · ${esc(next.a.label)}</div>`
+    :`<div class="hnum" style="font-size:20px;line-height:1.3">Nenhuma conta limitada</div>`);
+  const meter=(name,w,c,has)=>{
+    const u=Math.max(0,Math.min(100,w.percent||0)),l=lvl(100-u),t=Date.parse(w.resetsAt),ok=!has||!w.status||w.status==="ok";
+    const chip=!ok||u>=100?`<span class="chip crit">${t>now?"limitada até "+esc(fmtHour(new Date(t))):"limitada"}</span>`:"";
+    const rs=t>0?(t>now?`reseta em ${fmtLeft(t-now)} (${esc(ocWhen(new Date(t)))})`:"reset já passou"):"";
+    return `<div class="oc-m"><div class="l"><span>${name}</span><b class="tabular">${u}% usado</b></div>
+      <div class="meter"><i style="width:${u}%;--c:${l?lvlColor(l):c}"></i></div><div class="s"><span>${rs}</span>${chip}</div></div>`};
+  const cards=accs.map((a,i)=>{
+    const c=col(i),upd=a.updated?Date.parse(a.updated):0;
+    return `<div class="card acct"><div class="acct-head"><div class="who"><i class="adot" style="--c:${c}"></i><b>${esc(a.label)}</b></div>
+      <div class="acct-sub">prioridade ${esc(a.priority)}</div></div>
+      ${meter("5 horas",a.rolling,c,!!a.updated)}${meter("Semanal",a.weekly,c,!!a.updated)}${meter("Mensal",a.monthly,c,!!a.updated)}
+      <div class="oc-foot">${upd?`<span>atualizado há ${fmtAgo(now-upd)}</span>`:""}${a.stale?`<span class="old">dados antigos</span>`:""}${a.error?`<span class="err">${esc(a.error)}</span>`:""}</div></div>`}).join("");
+  box.innerHTML=`<section class="hero"><div class="card tile">${t1}</div><div class="card tile">${t2}</div></section>
+    <section class="oc-blk"><div class="sec-head"><h2>Histórico</h2><span class="sec-sub">% restante da janela limitante, últimos 7 dias</span></div>
+      <div class="card chart-card"><div class="chart"><div class="ylabels tabular" id="ocYl"></div>
+        <div class="plot" id="ocPlot" tabindex="0" role="img"><svg id="ocSvg" viewBox="0 0 960 260" preserveAspectRatio="none"></svg><div class="hover" id="ocHover"></div><div class="tip" id="ocTip"></div></div></div>
+        <div class="xlabels tabular" id="ocXl"></div><div class="legend chart-legend" id="ocLg"></div></div></section>
+    <section class="oc-blk"><div class="acc-head"><div class="sec-head"><h2>Contas</h2><span class="count">${accs.length} conta${accs.length===1?"":"s"}</span></div></div>
+      <div class="acc-grid">${cards}</div></section>`;
+  ocChart(accs,d.history||{},now);
+}
+// Monotone cubic path through pts ([x,y]); no overshoot between samples.
+function ocPath(p){
+  const n=p.length;if(!n)return"";
+  if(n===1)return`M${p[0][0].toFixed(1)},${p[0][1].toFixed(1)}h.1`;
+  const dx=[],m=[],t=new Array(n);
+  for(let i=0;i<n-1;i++){dx[i]=p[i+1][0]-p[i][0]||1e-6;m[i]=(p[i+1][1]-p[i][1])/dx[i]}
+  t[0]=m[0];t[n-1]=m[n-2];
+  for(let i=1;i<n-1;i++)t[i]=m[i-1]*m[i]<=0?0:(m[i-1]+m[i])/2;
+  let d=`M${p[0][0].toFixed(1)},${p[0][1].toFixed(1)}`;
+  for(let i=0;i<n-1;i++){const h=dx[i]/3;
+    d+=`C${(p[i][0]+h).toFixed(1)},${(p[i][1]+t[i]*h).toFixed(1)} ${(p[i+1][0]-h).toFixed(1)},${(p[i+1][1]-t[i+1]*h).toFixed(1)} ${p[i+1][0].toFixed(1)},${p[i+1][1].toFixed(1)}`}
+  return d}
+function ocChart(accs,hist,now){
+  const S=7*86400e3,t0=now-S,W=960,H=260,PT=8,PB=4,X=t=>(t-t0)/S*W,Y=v=>PT+(100-v)/100*(H-PT-PB);
+  const series=accs.map((a,i)=>({a,c:`var(--acc-${i%6+1})`,pts:(hist[a.id]||[]).filter(p=>p[0]*1000>=t0).map(p=>({t:p[0]*1000,b:100-Math.max(p[1],p[2]),w:100-p[2]}))}));
+  const has=series.some(s=>s.pts.length);
+  $("#ocYl").innerHTML=[0,25,50,75,100].map(v=>`<span style="top:${(Y(v)/H*100).toFixed(2)}%">${v}%</span>`).join("");
+  const xl=[];for(let k=0;k<=7;k++){const t=t0+k*86400e3,d=new Date(t);xl.push(`<span style="left:${(k/7*100).toFixed(2)}%;transform:translateX(${k===0?0:k===7?-100:-50}%)">${esc(fmtDay(d))}</span>`)}
+  $("#ocXl").innerHTML=xl.join("");
+  $("#ocLg").innerHTML=series.map(s=>`<span class="lg"><i style="--c:${s.c}"></i>${esc(s.a.label)}</span>`).join("");
+  let svg=[0,25,50,75,100].map(v=>`<line class="grid" x1="0" x2="${W}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}"/>`).join("");
+  if(!has){
+    $("#ocSvg").innerHTML=svg;
+    $("#ocPlot").insertAdjacentHTML("beforeend",`<div class="oc-empty" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center">Sem histórico ainda — o primeiro ponto aparece alguns minutos depois de configurar a chave.</div>`);
+    return}
+  const GAP=30*60e3;
+  const draw=(s,key,cls)=>{
+    let seg=[],out="";
+    const flush=()=>{if(seg.length)out+=ocPath(seg);seg=[]};
+    let last=0;
+    for(const p of s.pts){if(last&&p.t-last>GAP)flush();seg.push([X(p.t),Y(p[key])]);last=p.t}
+    flush();
+    return `<path class="halo" d="${out}"/><path class="ln ${cls}" style="--c:${s.c}" d="${out}"/>`};
+  svg+=series.map(s=>draw(s,"w","wk")).join("")+series.map(s=>draw(s,"b","")).join("");
+  $("#ocSvg").innerHTML=svg;
+  const plot=$("#ocPlot"),hov=$("#ocHover"),tip=$("#ocTip");
+  const at=(s,t)=>{let r=null;for(const p of s.pts){if(p.t<=t)r=p;else break}return r&&t-r.t<=GAP*2?r:null};
+  const off=()=>{hov.style.opacity=0;tip.style.display="none"};
+  plot.onmousemove=e=>{
+    const r=plot.getBoundingClientRect(),px=Math.max(0,Math.min(r.width,e.clientX-r.left)),t=t0+px/r.width*S;
+    hov.style.left=px+"px";hov.style.opacity=1;
+    tip.innerHTML=`<div class="d">${esc(fmtDate(new Date(t)))}</div>`+series.map(s=>{const p=at(s,t);
+      return `<div class="r"><span><i class="adot" style="--c:${s.c}"></i>${esc(s.a.label)}</span><b class="tabular">${p?p.b+"% restante":"—"}</b></div>`}).join("");
+    tip.style.display="block";
+    tip.style.left=(px>r.width/2?px-tip.offsetWidth-12:px+12)+"px";tip.style.top="8px"};
+  plot.onmouseleave=off;
+}
+{const b=$("#ocToggle");
+  if(b)b.addEventListener("click",()=>ocSetView(!OC.on));
+  document.addEventListener("visibilitychange",()=>{if(OC.on&&!document.hidden)ocLoad()});
+  if(new URLSearchParams(location.search).get("view")==="opencode")ocSetView(true);else if(b)ocSetView(false)}
 </script>
 <script>
 /* Fundo ASCII "aurora": faixas coloridas que ondulam devagar; o mouse acende a região. */

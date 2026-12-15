@@ -37,6 +37,8 @@ type Handlers struct {
 	PatchFields gin.HandlerFunc
 	// DeleteFile deletes the auth file named in the "name" query parameter (management handler).
 	DeleteFile gin.HandlerFunc
+	// OpenCodeKeys returns the configured OpenCode Go accounts, sorted; read fresh on every poll.
+	OpenCodeKeys func() []OpenCodeKey
 }
 
 // modePriority maps usage modes to credential priorities. Higher priorities are spent
@@ -207,6 +209,13 @@ func Register(engine *gin.Engine, h Handlers) {
 	g.GET("", page)
 	g.GET("/", page)
 	g.GET("/download/tray", serveTray)
+	if h.OpenCodeKeys != nil {
+		DefaultOpenCode().Start(h.OpenCodeKeys)
+		g.GET("/api/opencode", func(c *gin.Context) {
+			c.Header("Cache-Control", "no-store")
+			c.JSON(http.StatusOK, DefaultOpenCode().Response(h.OpenCodeKeys(), time.Now()))
+		})
+	}
 	g.GET("/api/data", func(c *gin.Context) {
 		if c.Query("refresh") == "1" && c.GetHeader(uiHeader) == "1" {
 			t.Refresh(c.Request.Context(), false)
